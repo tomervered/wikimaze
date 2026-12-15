@@ -52,4 +52,15 @@ async function pool(type, genre, lang) {
   }
 }
 
-module.exports = { load, list, titles, pool, BASE };
+// A title's prebuilt details (see details.js) in `lang`, or null when the
+// build has none (not in the store, not built yet, or unreadable).
+async function details(lang, imdb) {
+  if (process.env.SNAPSHOT_URL === 'off' || !/^tt\d+$/.test(imdb)) return null;
+  try {
+    return await getJson(`${BASE}/details/${lang}/${imdb}.json`, { ttl: 6 * 3600, timeout: 3000 });
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { load, list, titles, pool, details, BASE };

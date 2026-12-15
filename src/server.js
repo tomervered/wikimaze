@@ -80,16 +80,19 @@ async function route(req, res) {
   const origin = `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers['x-forwarded-host'] || req.headers.host}`;
 
   if (parts.length === 0 || (parts.length === 1 && parts[0] === 'configure')) {
-    return send(res, 200, configurePage(origin, lang, region), { type: 'text/html', maxAge: 3600 });
+    return send(res, 200, configurePage(origin, lang, region), { type: 'text/html', maxAge: DAY, stale: 7 * DAY });
   }
   if (parts.length === 1 && parts[0] === 'manifest.json') {
-    return send(res, 200, addon.manifest(lang, lists, region), { maxAge: 3600 });
+    // A day: Stremio asks again rarely, and a new version reaches everyone
+    // within a day of the deploy.
+    return send(res, 200, addon.manifest(lang, lists, region), { maxAge: DAY, stale: 7 * DAY });
   }
   if (parts[0] === 'api') return api(res, parts[1], url.searchParams, lang, region);
   if (parts.length === 1 && parts[0] === 'health') {
     return send(res, 200, { ok: true });
   }
   if (parts.length === 1 && parts[0] === 'warm') {
+    if (!warmAllowed(req)) return send(res, 401, { err: 'not allowed' });
     return send(res, 200, await warm(origin));
   }
 
@@ -108,7 +111,8 @@ async function route(req, res) {
   if (parts[0] === 'meta' && parts.length === 3) {
     const [, type, id] = parts;
     const meta = await addon.meta(type, decodeURIComponent(id), lang);
-    if (!meta) return send(res, 404, { meta: null });
+    // Kept for a while, so a made-up id costs at most one lookup per CDN copy.
+    if (!meta) return send(res, 404, { meta: null }, { maxAge: 6 * 3600 });
     if (meta.partial) {
       delete meta.partial;
       return send(res, 200, { meta }, { maxAge: 300 });
@@ -127,10 +131,10 @@ async function route(req, res) {
 async function api(res, name, params, pathLang, pathRegion) {
   const lang = params.get('lang') || pathLang;
   const region = params.get('region') || pathRegion;
-  if (name === 'genres') return send(res, 200, { genres: genres.all(lang) }, { maxAge: DAY });
+  if (name === 'genres') return send(res, 200, { genres: genres.all(lang) }, { maxAge: DAY, stale: 7 * DAY });
   if (name === 'lists') {
     const m = addon.manifest(lang, 'tvnca');
-    return send(res, 200, { lists: m.catalogs.map(({ type, id, name: n }) => ({ type, id, name: n })) }, { maxAge: 3600 });
+    return send(res, 200, { lists: m.catalogs.map(({ type, id, name: n }) => ({ type, id, name: n })) }, { maxAge: DAY, stale: 7 * DAY });
   }
   if (name !== 'search') return send(res, 404, { err: 'not found' });
   const type = params.get('type') === 'series' ? 'series' : 'movie';
@@ -178,6 +182,19 @@ const WARM_FIRST = [
 // Built from the same Wikipedia data as movie trending, so they go second.
 const WARM_AFTER = ['series/wikimaze-trending', 'movie/wikimaze-hot'];
 
+// /warm fires 18 catalog builds, so strangers must not call it. Vercel's
+// cron sends "Authorization: Bearer <CRON_SECRET>" when the project has that
+// environment variable. Without one, each server runs it at most once in
+// ten minutes.
+let lastWarm = 0;
+function warmAllowed(req) {
+  const secret = process.env.CRON_SECRET;
+  if (secret) return req.headers.authorization === `Bearer ${secret}`;
+  if (Date.now() - lastWarm < 10 * 60000) return false;
+  lastWarm = Date.now();
+  return true;
+}
+
 async function warm(origin) {
   const out = {};
   const hit = async (lang, path) => {
@@ -199,9 +216,30 @@ async function warm(origin) {
   return out;
 }
 
+// The longest a request may run before it gets a 504. Normal pages take a
+// few seconds at worst; this stops a stuck one from holding a server (and
+// Vercel's monthly memory allowance) for the platform's five minutes.
+// /warm waits on many catalog builds, so it gets longer.
+const DEADLINE_MS = Number(process.env.REQUEST_DEADLINE_MS) || 25000;
+const WARM_DEADLINE_MS = 60000;
+
+function withDeadline(promise, ms) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(`No answer in ${ms} ms`), { late: true })), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 function handler(req, res) {
   const started = Date.now();
-  return route(req, res)
+  const ms = /\/warm(\?|$)/.test(req.url) ? WARM_DEADLINE_MS : DEADLINE_MS;
+  return withDeadline(route(req, res), ms)
+    .catch((err) => {
+      if (!err.late) throw err;
+      console.error(`${req.url}: ${err.message}`);
+      if (!res.headersSent) send(res, 504, { err: 'timeout' });
+    })
     .catch((err) => {
       console.error(`${req.url}: ${err.message}`);
       if (!res.headersSent) send(res, 502, { err: 'upstream error' });

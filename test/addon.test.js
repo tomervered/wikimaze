@@ -428,3 +428,104 @@ test('genre filter: list titles, then the genre pool, then older years live', as
     undo.forEach((u) => u());
   }
 });
+
+test('prebuilt details: title pages need no Wikidata query and one TVmaze call', async () => {
+  const snapshot = require('../src/snapshot');
+  const calls = [];
+  const undo = [
+    stub(snapshot, 'details', async (lang, imdb) =>
+      imdb === 'tt0903747'
+        ? { type: 'series', mazeId: 169, qid: 'Q1079', name: 'שובר שורות', genres: [], cast: [], director: [], country: [] }
+        : imdb === 'tt1375666'
+          ? { type: 'movie', qid: 'Q25188', name: 'Inception', year: '2010', genres: [], cast: [], director: [], writer: [], country: [] }
+          : null
+    ),
+    stub(wikidata, 'details', async () => calls.push('wikidata')),
+    stub(tvmaze, 'showByImdb', async () => calls.push('lookup')),
+    stub(tvmaze, 'showFull', async (id) => (calls.push(`full ${id}`), { id, name: 'Breaking Bad', _embedded: { episodes: [] } })),
+  ];
+  try {
+    assert.strictEqual((await addon.meta('series', 'tt0903747', 'he')).name, 'שובר שורות');
+    assert.strictEqual((await addon.meta('movie', 'tt1375666', 'en')).name, 'Inception');
+    assert.deepStrictEqual(calls, ['full 169']);
+  } finally {
+    undo.forEach((u) => u());
+  }
+});
+
+test('details build order: never built (newest seen first), then a month old', () => {
+  const { due } = require('../src/details');
+  const titles = {
+    a: { id: 'a', seen: { x: '2026-12-01' } },
+    b: { id: 'b', seen: { x: '2026-12-10' } },
+    c: { id: 'c' },
+    d: { id: 'd' },
+  };
+  const ix = { c: '2026-10-01', d: '2026-12-01' };
+  assert.deepStrictEqual(due(titles, [ix], '2026-12-15').map((e) => e.id), ['b', 'a', 'c']);
+});
+
+test('unknown title pages are cached; /warm needs the cron secret', async () => {
+  const undo = [stub(wikidata, 'details', async () => null)];
+  process.env.CRON_SECRET = 's3cret';
+  const server = createServer().listen(0);
+  const port = server.address().port;
+  const get = (p, headers = {}) =>
+    new Promise((resolve) => http.get({ port, path: p, headers }, (res) => { res.resume(); resolve(res); }));
+  try {
+    const missing = await get('/meta/movie/tt0000001.json');
+    assert.strictEqual(missing.statusCode, 404);
+    assert.match(missing.headers['cache-control'], /max-age=21600/);
+    assert.strictEqual((await get('/meta/movie/nonsense.json')).statusCode, 404);
+    assert.strictEqual((await get('/warm')).statusCode, 401);
+    assert.strictEqual((await get('/warm', { authorization: 'Bearer wrong' })).statusCode, 401);
+  } finally {
+    delete process.env.CRON_SECRET;
+    undo.forEach((u) => u());
+    server.close();
+  }
+});
+
+test('a host with too many waiting calls refuses new ones at once', async () => {
+  const slow = http.createServer((req, res) => setTimeout(() => res.end('{}'), 300)).listen(0);
+  const { getJson } = require('../src/http');
+  const base = `http://127.0.0.1:${slow.address().port}`;
+  try {
+    const calls = Array.from({ length: 30 }, (_, i) => getJson(`${base}/${i}`, { timeout: 5000 }).then(() => 'ok', (e) => (e.busy ? 'busy' : e.message)));
+    const out = await Promise.all(calls);
+    assert.strictEqual(out.filter((x) => x === 'ok').length, 24); // 4 at once + 20 waiting
+    assert.strictEqual(out.filter((x) => x === 'busy').length, 6);
+  } finally {
+    slow.close();
+  }
+});
+
+test('a request that runs too long gets a 504 instead of hanging', async () => {
+  process.env.REQUEST_DEADLINE_MS = '200';
+  delete require.cache[require.resolve('../src/server')];
+  const { createServer: fresh } = require('../src/server');
+  const undo = [stub(wikidata, 'details', () => new Promise(() => {}))];
+  const server = fresh().listen(0);
+  const port = server.address().port;
+  try {
+    const res = await new Promise((resolve) => http.get({ port, path: '/meta/movie/tt0000002.json' }, (r) => { r.resume(); resolve(r); }));
+    assert.strictEqual(res.statusCode, 504);
+    assert.strictEqual(res.headers['cache-control'], 'no-store');
+  } finally {
+    delete process.env.REQUEST_DEADLINE_MS;
+    undo.forEach((u) => u());
+    server.close();
+  }
+});
+
+test('manifest and install page are cached for a day', async () => {
+  const server = createServer().listen(0);
+  const port = server.address().port;
+  const head = (p) => new Promise((resolve) => http.get({ port, path: p }, (res) => { res.resume(); resolve(res.headers['cache-control']); }));
+  try {
+    assert.match(await head('/manifest.json'), /max-age=86400/);
+    assert.match(await head('/configure'), /max-age=86400/);
+  } finally {
+    server.close();
+  }
+});

@@ -14,14 +14,20 @@ const USER_AGENT =
 // it should never look like a flood to either service.
 const GENTLE = process.env.HTTP_GENTLE === '1';
 const MAX_PER_HOST = GENTLE
-  ? { 'query.wikidata.org': 2, 'api.tvmaze.com': 2 }
+  ? { 'query.wikidata.org': 2, 'api.tvmaze.com': 2, 'www.wikidata.org': 2 }
   : { 'query.wikidata.org': 5, 'api.tvmaze.com': 6 };
 // Least time between two calls to one host starting (ms): TVmaze's limit
 // is 20 calls per 10 s, so 600 ms keeps well under it.
 const GAP_PER_HOST = GENTLE
-  ? { 'query.wikidata.org': 500, 'api.tvmaze.com': 600 }
+  ? { 'query.wikidata.org': 500, 'api.tvmaze.com': 600, 'www.wikidata.org': 250 }
   : { 'query.wikidata.org': 100, 'api.tvmaze.com': 500 };
 const DEFAULT_PER_HOST = 4;
+// Calls that may wait for a slot per host before new ones are refused at
+// once. Under a crowd or a flood, a title page then falls back to the stored
+// copy within a moment instead of queueing until it times out, and the
+// upstream never sees more than MAX_PER_HOST calls from one server. The
+// snapshot build has no limit: it waits its turn.
+const MAX_WAITING = GENTLE ? Infinity : 20;
 const DEFAULT_TIMEOUT = 12000;
 // The snapshot build (scripts/build-snapshot.js) is not answering anyone and
 // can wait longer: it multiplies every time limit by this.
@@ -42,6 +48,7 @@ async function withHostSlot(host, fn) {
     hosts.set(host, h);
   }
   if (h.active >= (MAX_PER_HOST[host] || DEFAULT_PER_HOST)) {
+    if (h.queue.length >= MAX_WAITING) throw new BusyError(host);
     await new Promise((resolve) => h.queue.push(resolve));
   }
   h.active++;
@@ -64,6 +71,13 @@ class HttpError extends Error {
   constructor(status, url) {
     super(`HTTP ${status} for ${url}`);
     this.status = status;
+  }
+}
+
+class BusyError extends Error {
+  constructor(host) {
+    super(`Too many calls waiting for ${host}`);
+    this.busy = true;
   }
 }
 
@@ -131,4 +145,4 @@ function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeo
   return promise;
 }
 
-module.exports = { getJson, HttpError, USER_AGENT };
+module.exports = { getJson, HttpError, BusyError, USER_AGENT };

@@ -305,7 +305,7 @@ async function entity(id) {
   return data && data.entities ? Object.values(data.entities)[0] : null;
 }
 
-async function labelsFor(ids, lang) {
+async function labelsFor(ids, lang, timeout = 4000) {
   const unique = [...new Set(ids)].filter((x) => /^Q\d+$/.test(x));
   if (!unique.length) return {};
   const rows = await sparql(
@@ -314,7 +314,7 @@ async function labelsFor(ids, lang) {
       ${labelClause(lang)}
     }`,
     7 * 24 * 3600,
-    4000
+    timeout
   );
   const out = {};
   for (const r of rows) {
@@ -353,21 +353,20 @@ function earliestDate(values) {
   return dates[0];
 }
 
-// Everything Wikidata knows about a title, already labelled in `lang`.
-async function details(imdb, type, lang) {
-  const id = await itemForImdb(imdb, type);
-  if (!id) return null;
-  const ent = await entity(id);
-  if (!ent) return null;
+// The labels a title's details need (genres, people, countries).
+function labelIds(ent) {
+  return [
+    ...allClaims(ent, 'P136').map((v) => v.id),
+    ...allClaims(ent, 'P57').map((v) => v.id),
+    ...allClaims(ent, 'P161').map((v) => v.id).slice(0, 15),
+    ...allClaims(ent, 'P58').map((v) => v.id).slice(0, 5),
+    ...allClaims(ent, 'P495').map((v) => v.id),
+  ];
+}
 
-  const genreIds = allClaims(ent, 'P136').map((v) => v.id);
-  const directorIds = allClaims(ent, 'P57').map((v) => v.id);
-  const castIds = allClaims(ent, 'P161').map((v) => v.id).slice(0, 15);
-  const writerIds = allClaims(ent, 'P58').map((v) => v.id).slice(0, 5);
-  const countryIds = allClaims(ent, 'P495').map((v) => v.id);
-  const labels = await labelsFor([...genreIds, ...directorIds, ...castIds, ...writerIds, ...countryIds], lang).catch(() => ({}));
+// A title's details from its entity and a { Qid: label } map in `lang`.
+function detailsFrom(id, ent, type, lang, labels) {
   const names = (ids) => [...new Set(ids.map((x) => labels[x]).filter(Boolean))];
-
   const released = earliestDate(allClaims(ent, type === 'movie' ? 'P577' : 'P580'));
   const ended = type === 'series' ? earliestDate(allClaims(ent, 'P582')) : undefined;
   const duration = claims(ent, 'P2047')[0];
@@ -384,14 +383,77 @@ async function details(imdb, type, lang) {
     year: released && released.iso.slice(0, 4),
     endYear: ended && ended.iso.slice(0, 4),
     runtime,
-    genres: names(genreIds),
-    director: names(directorIds),
-    writer: names(writerIds),
-    cast: names(castIds),
-    country: names(countryIds),
+    genres: names(allClaims(ent, 'P136').map((v) => v.id)),
+    director: names(allClaims(ent, 'P57').map((v) => v.id)),
+    writer: names(allClaims(ent, 'P58').map((v) => v.id).slice(0, 5)),
+    cast: names(allClaims(ent, 'P161').map((v) => v.id).slice(0, 15)),
+    country: names(allClaims(ent, 'P495').map((v) => v.id)),
     tvmazeId: claims(ent, 'P8600')[0],
     wikipedia: ent.sitelinks && (ent.sitelinks[`${lang}wiki`] || ent.sitelinks.enwiki),
   };
+}
+
+// Everything Wikidata knows about a title, already labelled in `lang`.
+async function details(imdb, type, lang) {
+  const id = await itemForImdb(imdb, type);
+  if (!id) return null;
+  const ent = await entity(id);
+  if (!ent) return null;
+  const labels = await labelsFor(labelIds(ent), lang).catch(() => ({}));
+  return detailsFrom(id, ent, type, lang, labels);
+}
+
+// Wikidata items for many IMDb ids in one query: { tt: Qid }, preferring an
+// item of the title's own type. Used by the snapshot build.
+async function itemsForImdbs(titles) {
+  const out = {};
+  const ids = [...new Set(titles.map((t) => t.imdb))].filter((x) => /^tt\d+$/.test(x));
+  const typeOf = new Map(titles.map((t) => [t.imdb, t.type]));
+  for (let i = 0; i < ids.length; i += 200) {
+    const rows = await sparql(
+      `SELECT ?imdb ?item ?cls WHERE {
+        VALUES ?imdb { ${ids.slice(i, i + 200).map((x) => `"${x}"`).join(' ')} }
+        ?item wdt:P345 ?imdb. OPTIONAL { ?item wdt:P31 ?cls. }
+      }`,
+      3600,
+      60000
+    );
+    for (const r of rows) {
+      const imdb = r.imdb.value;
+      const wanted = new Set(CLASSES[typeOf.get(imdb)] || []);
+      const fits = r.cls && wanted.has(qid(r.cls.value));
+      if (!out[imdb] || (fits && !out[imdb].fits)) out[imdb] = { id: qid(r.item.value), fits };
+    }
+  }
+  return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.id]));
+}
+
+// Details for many titles in every language, for the snapshot build:
+// one item lookup per 200 titles, one entity download per title and one
+// label query per language per batch. Returns { byLang: { lang: { tt:
+// details } }, none: Set of ids Wikidata has no item for }. A title whose
+// entity or labels failed is in neither, so the next run tries it again.
+async function detailsMany(titles, langs) {
+  const qids = await itemsForImdbs(titles);
+  const none = new Set(titles.map((t) => t.imdb).filter((x) => !qids[x]));
+  const ents = [];
+  for (const t of titles) {
+    const id = qids[t.imdb];
+    if (!id) continue;
+    const ent = await entity(id).catch(() => null);
+    if (ent) ents.push({ ...t, id, ent });
+  }
+  const byLang = {};
+  for (const lang of langs) {
+    byLang[lang] = {};
+    for (let i = 0; i < ents.length; i += 40) {
+      const batch = ents.slice(i, i + 40);
+      const labels = await labelsFor(batch.flatMap((x) => labelIds(x.ent)), lang, 30000).catch(() => null);
+      if (!labels) continue;
+      for (const x of batch) byLang[lang][x.imdb] = detailsFrom(x.id, x.ent, x.type, lang, labels);
+    }
+  }
+  return { byLang, none };
 }
 
 // Map Wikipedia article titles (of the `wiki` language edition) to films and
@@ -493,6 +555,7 @@ module.exports = {
   classics,
   labelsByImdb,
   details,
+  detailsMany,
   itemForImdb,
   itemsForWikiTitles,
 };
