@@ -499,3 +499,33 @@ test('a host with too many waiting calls refuses new ones at once', async () => 
     slow.close();
   }
 });
+
+test('a request that runs too long gets a 504 instead of hanging', async () => {
+  process.env.REQUEST_DEADLINE_MS = '200';
+  delete require.cache[require.resolve('../src/server')];
+  const { createServer: fresh } = require('../src/server');
+  const undo = [stub(wikidata, 'details', () => new Promise(() => {}))];
+  const server = fresh().listen(0);
+  const port = server.address().port;
+  try {
+    const res = await new Promise((resolve) => http.get({ port, path: '/meta/movie/tt0000002.json' }, (r) => { r.resume(); resolve(r); }));
+    assert.strictEqual(res.statusCode, 504);
+    assert.strictEqual(res.headers['cache-control'], 'no-store');
+  } finally {
+    delete process.env.REQUEST_DEADLINE_MS;
+    undo.forEach((u) => u());
+    server.close();
+  }
+});
+
+test('manifest and install page are cached for a day', async () => {
+  const server = createServer().listen(0);
+  const port = server.address().port;
+  const head = (p) => new Promise((resolve) => http.get({ port, path: p }, (res) => { res.resume(); resolve(res.headers['cache-control']); }));
+  try {
+    assert.match(await head('/manifest.json'), /max-age=86400/);
+    assert.match(await head('/configure'), /max-age=86400/);
+  } finally {
+    server.close();
+  }
+});
