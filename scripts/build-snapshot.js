@@ -16,10 +16,15 @@ const genres = require('../src/genres');
 const wikidata = require('../src/wikidata');
 const { REGIONS } = require('../src/trending');
 const pools = require('../src/pools');
+const details = require('../src/details');
 
 // TVmaze lookups per run for series that have none yet (TVmaze allows 20
 // calls per 10 s; the store keeps the answer, so later runs skip them).
 const MAZE_LOOKUPS = 600;
+
+// Minutes the prebuilt title details (src/details.js) may take per run; the
+// titles not reached wait for the next run and are looked up live meanwhile.
+const DETAILS_BUDGET_MIN = Number(process.env.DETAILS_BUDGET_MIN) || 30;
 
 function readPrevious(dir, lang) {
   try {
@@ -55,8 +60,10 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   let failures = 0;
   let total = 0;
+  const allLangs = langs.length ? langs : ['en', 'he'];
+  const allTitles = {};
 
-  for (const lang of langs.length ? langs : ['en', 'he']) {
+  for (const lang of allLangs) {
     const previous = readPrevious(previousDir, lang);
     const built = {};
     const failed = [];
@@ -111,6 +118,7 @@ async function main() {
     const started = Date.now();
     const sizes = await pools.buildAll(lang, previousDir, outDir, lists, (m) => console.error(`${lang} pool ${m}`));
     console.log(`${lang} pools: ${sizes.movie} films, ${sizes.series} series in ${Date.now() - started} ms`);
+    Object.assign(allTitles, merged.titles);
     const file = path.join(outDir, `${lang}.json`);
     fs.writeFileSync(file, JSON.stringify({ built: new Date().toISOString(), ...merged }));
     console.log(
@@ -118,6 +126,13 @@ async function main() {
         `${(fs.statSync(file).size / 1024).toFixed(0)} KB`
     );
   }
+  const d = await details.buildAll(allLangs, allTitles, previousDir, outDir, DETAILS_BUDGET_MIN * 60000, (m) =>
+    console.error(`details ${m}`)
+  );
+  console.log(
+    `details: ${d.built} built, ${d.missing} not on Wikidata, ${d.done} of ${d.total} titles ready, ` +
+      `${d.left} left for later runs, ${(d.ms / 60000).toFixed(1)} min`
+  );
   // Fail the run only when nothing could be built at all.
   if (failures === total) process.exit(1);
 }

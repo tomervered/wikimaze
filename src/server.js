@@ -90,6 +90,7 @@ async function route(req, res) {
     return send(res, 200, { ok: true });
   }
   if (parts.length === 1 && parts[0] === 'warm') {
+    if (!warmAllowed(req)) return send(res, 401, { err: 'not allowed' });
     return send(res, 200, await warm(origin));
   }
 
@@ -108,7 +109,8 @@ async function route(req, res) {
   if (parts[0] === 'meta' && parts.length === 3) {
     const [, type, id] = parts;
     const meta = await addon.meta(type, decodeURIComponent(id), lang);
-    if (!meta) return send(res, 404, { meta: null });
+    // Kept for a while, so a made-up id costs at most one lookup per CDN copy.
+    if (!meta) return send(res, 404, { meta: null }, { maxAge: 6 * 3600 });
     if (meta.partial) {
       delete meta.partial;
       return send(res, 200, { meta }, { maxAge: 300 });
@@ -177,6 +179,19 @@ const WARM_FIRST = [
 ];
 // Built from the same Wikipedia data as movie trending, so they go second.
 const WARM_AFTER = ['series/wikimaze-trending', 'movie/wikimaze-hot'];
+
+// /warm fires 18 catalog builds, so strangers must not call it. Vercel's
+// cron sends "Authorization: Bearer <CRON_SECRET>" when the project has that
+// environment variable. Without one, each server runs it at most once in
+// ten minutes.
+let lastWarm = 0;
+function warmAllowed(req) {
+  const secret = process.env.CRON_SECRET;
+  if (secret) return req.headers.authorization === `Bearer ${secret}`;
+  if (Date.now() - lastWarm < 10 * 60000) return false;
+  lastWarm = Date.now();
+  return true;
+}
 
 async function warm(origin) {
   const out = {};

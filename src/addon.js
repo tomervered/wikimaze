@@ -308,8 +308,15 @@ function joinDescription(...parts) {
   return kept.length ? kept.join('\n\n') : undefined;
 }
 
+// The prebuilt details of a title (snapshot.details), when they are for
+// this type; null otherwise.
+async function prebuilt(imdb, type, lang) {
+  const d = await snapshot.details(lang, imdb).catch(() => null);
+  return d && d.type === type ? d : null;
+}
+
 async function movieMeta(imdb, lang) {
-  const wd = await wikidata.details(imdb, 'movie', lang);
+  const wd = (await prebuilt(imdb, 'movie', lang)) || (await wikidata.details(imdb, 'movie', lang));
   if (!wd || !wd.name) return null;
   return {
     id: imdb,
@@ -342,9 +349,13 @@ function wikiLinks(wd) {
 }
 
 async function seriesMeta(imdb, lang) {
+  // Prebuilt details carry the TVmaze id too: no Wikidata query and only
+  // one TVmaze call (episodes stay live, so new ones show up at once).
+  const pre = await prebuilt(imdb, 'series', lang);
+  const knownMaze = pre && pre.mazeId !== undefined;
   const [wd, found] = await Promise.all([
-    wikidata.details(imdb, 'series', lang).catch(() => null),
-    tvmaze.showByImdb(imdb).catch(() => null),
+    pre || wikidata.details(imdb, 'series', lang).catch(() => null),
+    knownMaze ? (pre.mazeId ? { id: pre.mazeId } : null) : tvmaze.showByImdb(imdb).catch(() => null),
   ]);
   let show = found;
   if (!show && wd && wd.tvmazeId) show = { id: wd.tvmazeId };

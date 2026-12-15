@@ -1,0 +1,41 @@
+# Checks once an hour that the add-on answers and that the daily data build
+# still runs. A failed run makes GitHub email the repository owner (see
+# Settings > Notifications > Actions: "Only notify for failed workflows").
+# Asks only cached or trivial pages, so it costs WikiMaze, Wikidata and
+# TVmaze almost nothing, and it sends nothing about anyone.
+name: Health check
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SITE: https://wikimaze-seven.vercel.app
+    steps:
+      - name: Add-on answers
+        run: |
+          set -e
+          for path in /health /manifest.json /catalog/movie/wikimaze-trending.json /meta/movie/tt0111161.json; do
+            code=$(curl -s -o body.json -w '%{http_code} %{time_total}' --max-time 30 "$SITE$path")
+            echo "$path -> $code s"
+            case "$code" in 200\ *) ;; *) echo "::error::$path answered $code"; exit 1 ;; esac
+          done
+          grep -q '"metas":\[{' <(curl -s --max-time 30 "$SITE/catalog/movie/wikimaze-trending.json") \
+            || { echo "::error::Trending list is empty"; exit 1; }
+      - name: Data build is fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          date=$(gh api "repos/${{ github.repository }}/commits/data" --jq .commit.committer.date)
+          age=$(( ($(date +%s) - $(date -d "$date" +%s)) / 3600 ))
+          echo "data branch built $date ($age h ago)"
+          if [ "$age" -gt 48 ]; then echo "::error::No data build for $age hours"; exit 1; fi
