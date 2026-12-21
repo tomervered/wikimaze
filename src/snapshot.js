@@ -6,7 +6,8 @@
 // minutes, so a catalog or search request costs one download at most, never
 // a Wikidata query.
 
-const { getJson } = require('./http');
+const { getJson, USER_AGENT } = require('./http');
+const searchindex = require('./searchindex');
 
 const BASE =
   process.env.SNAPSHOT_URL || 'https://raw.githubusercontent.com/tomervered/wikimaze/data/snapshot';
@@ -63,4 +64,43 @@ async function details(lang, imdb) {
   }
 }
 
-module.exports = { load, list, titles, pool, details, BASE };
+// The search index (searchindex.js), or null when `lang` has no names in it
+// or the file can't be read; search then works as it did without one.
+// Loaded on a server's first search and kept: later searches use the copy in
+// memory, and one older than INDEX_TTL is replaced in the background, so
+// nobody waits for that and a failed download changes nothing.
+const INDEX_TTL = 6 * 3600 * 1000;
+const INDEX_RETRY = 60 * 1000;
+const INDEX_TIMEOUT = 8000;
+let index = null;
+let indexLoad = null;
+let indexNext = 0; // when to ask for the file again
+
+async function fetchIndex() {
+  const res = await fetch(`${BASE}/index.bin.gz`, {
+    headers: { 'User-Agent': USER_AGENT },
+    signal: AbortSignal.timeout(INDEX_TIMEOUT),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return searchindex.open(Buffer.from(await res.arrayBuffer()));
+}
+
+async function searchIndex(lang) {
+  if (process.env.SNAPSHOT_URL === 'off' || !searchindex.LANGS.includes(lang)) return null;
+  if (!indexLoad && Date.now() >= indexNext) {
+    indexLoad = fetchIndex()
+      .then((ix) => {
+        index = ix;
+        indexNext = Date.now() + INDEX_TTL;
+      })
+      .catch((err) => {
+        console.error(`search index: ${err.message}`);
+        indexNext = Date.now() + INDEX_RETRY;
+      })
+      .finally(() => (indexLoad = null));
+  }
+  if (!index && indexLoad) await indexLoad;
+  return index;
+}
+
+module.exports = { load, list, titles, pool, details, searchIndex, BASE };

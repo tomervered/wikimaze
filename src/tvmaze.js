@@ -54,6 +54,16 @@ async function allShows() {
   return out;
 }
 
+// allShows, read once per run however many parts of the build need it.
+let once = null;
+function allShowsOnce() {
+  if (!once) {
+    once = allShows();
+    once.catch(() => (once = null));
+  }
+  return once;
+}
+
 // Shows with an episode out in the last `days` days, on TV in the given
 // countries or on streaming services, ordered by TVmaze's popularity weight.
 async function airingNow(countries = ['US', 'GB'], days = 7) {
@@ -123,4 +133,4 @@ function bestLogo(show) {
   return logo && logo.resolutions && logo.resolutions.original && logo.resolutions.original.url;
 }
 
-module.exports = { isIndian, allShows, showByImdb, showFull, search, airingNow, premieres, stripHtml, image, bestBackground, bestLogo };
+module.exports = { isIndian, allShows, allShowsOnce, showByImdb, showFull, search, airingNow, premieres, stripHtml, image, bestBackground, bestLogo };

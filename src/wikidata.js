@@ -28,16 +28,16 @@ function labelClause(lang, v = '?item', out = '?label') {
   return `${parts.join('\n      ')}\n      BIND(COALESCE(${chain.map((_, i) => `?lab${i}`).join(', ')}) AS ${out})`;
 }
 
-function sparql(query, ttl, timeout) {
+function sparql(query, ttl, timeout, keep = true) {
   const accept = 'application/sparql-results+json';
   const done = (r) => (r ? r.results.bindings : []);
   // Long queries (hundreds of titles) go as a POST body. Measure the encoded
   // form: quotes and spaces triple in size, and the server rejects long URLs.
   const q = encodeURIComponent(query);
   if (q.length > 6000) {
-    return getJson(SPARQL, { ttl, accept, timeout, body: `format=json&query=${q}` }).then(done);
+    return getJson(SPARQL, { ttl, accept, timeout, keep, body: `format=json&query=${q}` }).then(done);
   }
-  return getJson(`${SPARQL}?format=json&query=${q}`, { ttl, accept, timeout }).then(done);
+  return getJson(`${SPARQL}?format=json&query=${q}`, { ttl, accept, timeout, keep }).then(done);
 }
 
 function qid(uri) {
@@ -456,6 +456,71 @@ async function detailsMany(titles, langs) {
   return { byLang, none };
 }
 
+// Every film and series with an IMDb id, for the search index:
+// [{ q: 'Q..', t: 'tt..', s: Wikipedia editions, series }], one per IMDb id.
+// One plain query per class: with all classes in one, the query service runs
+// into its 60 s limit.
+async function allTitles() {
+  const byId = new Map();
+  const asked = ['movie', 'series'].flatMap((type) => CLASSES[type].map((c) => [type, c]));
+  for (const [type, c] of asked) {
+    const ask = () =>
+      sparql(`SELECT ?i ?t ?s WHERE { ?i wdt:P31 wd:${c}; wdt:P345 ?t; wikibase:sitelinks ?s. }`, 0, 60000, false);
+    const rows = await ask().catch(ask); // one retry; a missing class fails the whole list
+    for (const r of rows) {
+      const t = r.t.value;
+      if (!/^tt\d{7,9}$/.test(t)) continue;
+      const x = { q: qid(r.i.value), t, s: Number(r.s.value), series: type === 'series' };
+      const old = byId.get(t);
+      // Two items for one id: the better known one.
+      if (!old || x.s > old.s) byId.set(t, x);
+    }
+  }
+  // One item can carry two IMDb ids; its facts are stored once per item.
+  const byItem = new Map();
+  for (const x of byId.values()) if (!byItem.has(x.q)) byItem.set(x.q, x);
+  return [...byItem.values()];
+}
+
+// What the search index needs to know about many items, in one query:
+// Map of Qid -> { en, he, mul, title, other: [names], year, end, genres:
+// [Qids], indian }.
+async function titleFacts(qids) {
+  const rows = await sparql(
+    `SELECT ?i ?k ?v WHERE {
+      VALUES ?i { ${qids.map((q) => 'wd:' + q).join(' ')} }
+      { ?i rdfs:label ?v FILTER(LANG(?v) IN ("en", "he", "mul")) BIND("label" AS ?k) }
+      UNION { ?i skos:altLabel ?v FILTER(LANG(?v) IN ("en", "he")) BIND("other" AS ?k) }
+      UNION { ?i wdt:P1476 ?v BIND("title" AS ?k) }
+      UNION { ?i wdt:P577|wdt:P580 ?v BIND("from" AS ?k) }
+      UNION { ?i wdt:P582 ?v BIND("end" AS ?k) }
+      UNION { ?i wdt:P136|wdt:P31 ?v BIND("genre" AS ?k) }
+      UNION { ?i wdt:P495|wdt:P364 ?v VALUES ?v { wd:Q668 ${INDIAN_LANGS.map((q) => 'wd:' + q).join(' ')} } BIND("indian" AS ?k) }
+    }`,
+    0,
+    60000,
+    false
+  );
+  const out = new Map(qids.map((q) => [q, { other: [], genres: [] }]));
+  for (const r of rows) {
+    const f = out.get(qid(r.i.value));
+    const v = r.v.value;
+    const k = r.k.value;
+    if (!f) continue;
+    if (k === 'label') f[r.v['xml:lang']] = cleanTitle(v);
+    else if (k === 'other') f.other.push(cleanTitle(v));
+    else if (k === 'title') f.title = f.title || cleanTitle(v);
+    else if (k === 'genre') f.genres.push(qid(v));
+    else if (k === 'indian') f.indian = true;
+    else {
+      const y = /^\d{4}-/.test(v) ? Number(v.slice(0, 4)) : 0; // "unknown value" has no year
+      if (y && k === 'from') f.year = Math.min(f.year || y, y);
+      if (y && k === 'end') f.end = Math.max(f.end || y, y);
+    }
+  }
+  return out;
+}
+
 // Map Wikipedia article titles (of the `wiki` language edition) to films and
 // series in one query: { 'Title': { imdb, qid, name, year, type } }.
 async function itemsForWikiTitles(titles, wiki, lang) {
@@ -556,6 +621,8 @@ module.exports = {
   labelsByImdb,
   details,
   detailsMany,
+  allTitles,
+  titleFacts,
   itemForImdb,
   itemsForWikiTitles,
 };
