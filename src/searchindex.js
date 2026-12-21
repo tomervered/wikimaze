@@ -33,6 +33,9 @@ const MAZE_IMAGES = 'https://static.tvmaze.com/uploads/images/medium_portrait/';
 
 const clean = (s) => String(s || '').replace(/[\t\n\r]+/g, ' ').trim();
 const wordsOf = (s) => norm(s).split(' ').filter(Boolean);
+// The words a name is found by: its own, and hyphenated ones also written
+// together, so "spiderman" finds "Spider-Man".
+const indexWords = (s) => [...wordsOf(s), ...(s.match(/[\p{L}\p{N}]+(?:[-־‑–][\p{L}\p{N}]+)+/gu) || []).map((w) => norm(w).replace(/ /g, ''))];
 
 // Which letters a word has, as 32 bits: two words whose masks differ in
 // more than 2k bits can't be within k typos, which skips nearly every word.
@@ -102,7 +105,7 @@ function encode(records, built = new Date().toISOString()) {
     col.genres[i] = mask >>> 0;
     const names = [r.en, r.he, ...(r.al || [])].map(clean);
     text.push([names[0], names[1], clean(r.img), r.maze || '', ...names.slice(2)].join('\t'));
-    for (const w of new Set(names.flatMap(wordsOf))) {
+    for (const w of new Set(names.flatMap(indexWords))) {
       if (!postings.has(w)) postings.set(w, []);
       postings.get(w).push(i);
     }
@@ -237,7 +240,7 @@ class SearchIndex {
       const same = this.words[i].length === w.length;
       if (same || w.length > 1) out.push([i, same ? 1 : 0.8]);
     }
-    const max = !fuzzy || w.length < 4 || /^\d+$/.test(w) ? 0 : w.length < 6 ? 1 : 2;
+    const max = !fuzzy || w.length < 3 || /^\d+$/.test(w) ? 0 : w.length < 6 ? 1 : 2;
     if (max) {
       const mask = letters(w);
       for (let i = 0; i < this.words.length; i++) {
@@ -251,12 +254,12 @@ class SearchIndex {
     return out.sort((a, b) => b[1] - a[1]);
   }
 
-  // Titles having every word of the query (all but one of three or more,
-  // when looking for typos): [[position, score]].
+  // Titles having every word of the query: [[position, score]]. When looking
+  // for typos in three words or more, short ones ("of", "the") may be missing.
   matches(words, want, fuzzy) {
     const { flags, year, postAt, post } = this.col;
     const score = new Float32Array(this.count);
-    const hits = new Uint8Array(this.count);
+    const hits = new Uint16Array(this.count); // one bit per word of the query
     const last = new Uint8Array(this.count);
     words.forEach((w, n) => {
       for (const [v, weight] of this.variants(w, fuzzy)) {
@@ -264,7 +267,7 @@ class SearchIndex {
           const i = post[p];
           if (last[i] === n + 1) continue; // a surer variant matched already
           last[i] = n + 1;
-          hits[i]++;
+          hits[i] |= 1 << n;
           score[i] += weight;
         }
       }
@@ -273,22 +276,24 @@ class SearchIndex {
         for (let i = 0; i < this.count; i++) {
           if (year[i] !== Number(w) || last[i] === n + 1) continue;
           last[i] = n + 1;
-          hits[i]++;
+          hits[i] |= 1 << n;
           score[i] += 1;
         }
       }
     });
-    const need = fuzzy && words.length > 2 ? words.length - 1 : words.length;
+    const bitsOf = (list) => words.reduce((m, w, n) => (list.includes(w) ? m | (1 << n) : m), 0);
+    const need = (fuzzy && words.length > 2 && bitsOf(words.filter((w) => w.length > 3))) || bitsOf(words);
     const out = [];
     for (let i = 0; i < this.count; i++) {
-      if (hits[i] >= need && want(i, flags[i])) out.push([i, score[i] / words.length]);
+      if ((hits[i] & need) === need && want(i, flags[i])) out.push([i, score[i] / words.length]);
     }
     return out;
   }
 
   // Search: titles of `type` whose names (any language, other titles
   // included) match `q`, best first, as store entries named in `lang`.
-  // Correct spellings first; typos are considered only when few titles fit.
+  // Typos are looked for only when few titles fit as typed; a word typed
+  // right still counts more.
   search(q, { type, lang = 'en', genre, from, to, india = true } = {}) {
     const words = [...new Set(wordsOf(q))].slice(0, MAX_WORDS);
     if (!words.length) return [];
@@ -302,10 +307,7 @@ class SearchIndex {
       (!from || year[i] >= from) &&
       (!to || (year[i] > 0 && year[i] <= to));
     let rows = this.rank(this.matches(words, want, false), words);
-    if (rows.length < 5) {
-      const have = new Set(rows);
-      rows = [...rows, ...this.rank(this.matches(words, want, true), words).filter((i) => !have.has(i))];
-    }
+    if (rows.length < 5) rows = this.rank(this.matches(words, want, true), words);
     return rows.slice(0, MAX_ROWS).map((i) => this.entry(i, lang));
   }
 

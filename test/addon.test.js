@@ -540,6 +540,7 @@ const RECORDS = [
   { t: 'tt0108052', fame: 95, en: "Schindler's List", he: 'רשימת שינדלר', y: 1993, g: ['war'] },
   { t: 'tt5074352', fame: 40, en: 'Dangal', y: 2016, in: 1 },
   { t: 'tt9999999', fame: 0, en: 'Bad Breaks', y: 1990 },
+  { t: 'tt0145487', fame: 100, en: 'Spider-Man', y: 2002 },
   { t: 'tt12345678', series: true, fame: 5, en: 'Still Going', y: 2024, running: true },
 ];
 
@@ -550,6 +551,8 @@ test('index: typos, both languages, other names, years; famous first', async () 
   assert.strictEqual(ids('brakin bad')[0], 'tt0903747');
   assert.strictEqual(ids('הסנדק')[0], 'tt0068646');
   assert.strictEqual(ids('סנדק', { lang: 'en' })[0], 'tt0068646');
+  assert.strictEqual(ids('spiderman')[0], 'tt0145487');
+  assert.strictEqual(ids('spider man')[0], 'tt0145487');
   assert.strictEqual(ids('godfather')[0], 'tt0068646');
   assert.strictEqual(ids('chihiro')[0], 'tt0245429');
   assert.strictEqual(ids('schindlers list')[0], 'tt0108052');
@@ -633,7 +636,7 @@ test('harvest: new titles first, a share of the rest each day; TVmaze joined by 
   assert.deepStrictEqual(stored.get('Q1079').al, ['BrBa']);
   const shows = [
     { id: 169, name: 'Breaking Bad', externals: { imdb: 'tt0903747' }, weight: 99, premiered: '2008-01-20', ended: '2013-09-29', status: 'Ended', genres: ['Crime'], image: { medium: 'https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg' } },
-    { id: 5, name: 'Only TVmaze', externals: { imdb: 'tt7654321' }, weight: 30, premiered: '2025-01-01', status: 'Running', genres: [] },
+    { id: 5, name: 'Only TVmaze', externals: { imdb: 'tt7654321' }, weight: 55, premiered: '2025-01-01', status: 'Running', genres: [] },
     { id: 6, name: 'No id', externals: {} },
   ];
   const rows = harvest.rows([{ q: 'Q1079', t: 'tt0903747', s: 100, series: true }], stored, shows);

@@ -18,7 +18,7 @@ const tvmaze = require('./tvmaze');
 
 const REFRESH_DAYS = 30;
 const BATCH = 50;
-// Wikipedia editions (searchindex fame) from which a title is built ahead,
+// Wikipedia editions from which a title is built ahead,
 // and the lower mark at which a built one is let go, so a title on the edge
 // doesn't come and go.
 const FAMOUS = 10;
@@ -78,8 +78,8 @@ async function buildAll(langs, store, famous, previousDir, outDir, budgetMs, log
   const titles = { ...store };
   const keep = new Set(Object.keys(store));
   for (const r of famous || []) {
-    if (r.fame >= FAMOUS_KEEP) keep.add(r.t);
-    if (r.fame >= FAMOUS && !titles[r.t]) titles[r.t] = { id: r.t, type: r.series ? 'series' : 'movie', fame: r.fame };
+    if (r.wiki >= FAMOUS_KEEP) keep.add(r.t);
+    if (r.wiki >= FAMOUS && !titles[r.t]) titles[r.t] = { id: r.t, type: r.series ? 'series' : 'movie', fame: r.fame };
   }
   const indexes = {};
   for (const lang of langs) {

@@ -84,7 +84,7 @@ function rows(ids, known, shows) {
   for (const x of ids) {
     const r = known.get(x.q);
     if (!r || !r.en || r.t !== x.t) continue;
-    out.set(x.t, { t: x.t, series: x.series, fame: x.s, en: r.en, he: r.he, al: r.al, y: r.y, end: r.end, g: r.g, in: r.in });
+    out.set(x.t, { t: x.t, series: x.series, fame: x.s, wiki: x.s, en: r.en, he: r.he, al: r.al, y: r.y, end: r.end, g: r.g, in: r.in });
   }
   for (const s of shows) {
     const t = s.externals && s.externals.imdb;
@@ -93,7 +93,9 @@ function rows(ids, known, shows) {
     // TVmaze lists some TV films Wikidata files under films: they stay films.
     if (out.has(t) && !r.series) continue;
     r.series = true;
-    r.fame = Math.max(r.fame, Math.round((s.weight || 0) / 3));
+    // TVmaze's weight (0 to 100) on the scale of Wikipedia editions: 100 is
+    // about 33, 50 about 8.
+    r.fame = Math.max(r.fame, Math.round((s.weight || 0) ** 2 / 300));
     if (!same(s.name, r.en) && !(r.al || []).some((n) => same(n, s.name))) r.al = [...(r.al || []), s.name];
     if (s.premiered) r.y = Number(s.premiered.slice(0, 4));
     r.end = s.ended ? Number(s.ended.slice(0, 4)) : undefined;
