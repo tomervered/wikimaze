@@ -1,4 +1,4 @@
-# Checks once an hour that the add-on answers and that the daily data build
+# Checks a few times a day (GitHub delays busy schedules) that the add-on answers and that the daily data build
 # still runs. A failed run makes GitHub email the repository owner (see
 # Settings > Notifications > Actions: "Only notify for failed workflows").
 # Asks only cached or trivial pages, so it costs WikiMaze, Wikidata and
@@ -39,3 +39,15 @@ jobs:
           age=$(( ($(date +%s) - $(date -d "$date" +%s)) / 3600 ))
           echo "data branch built $date ($age h ago)"
           if [ "$age" -gt 48 ]; then echo "::error::No data build for $age hours"; exit 1; fi
+      - name: Search index is fresh and answers
+        run: |
+          set -e
+          code=$(curl -s -o index.json -w '%{http_code}' --max-time 30 "https://raw.githubusercontent.com/${{ github.repository }}/data/snapshot/index.json")
+          # Missing only before the first build that makes one: later builds
+          # carry the old one over when they can't make a new one.
+          if [ "$code" = 404 ]; then echo "::warning::No search index yet"; exit 0; fi
+          cat index.json
+          age=$(( ($(date +%s) - $(date -d "$(jq -r .built index.json)" +%s)) / 3600 ))
+          if [ "$age" -gt 72 ]; then echo "::error::Search index is $age hours old"; exit 1; fi
+          curl -s --max-time 30 "$SITE/catalog/movie/wikimaze-trending/search=intersteler.json" | grep -q tt0816692 \
+            || { echo "::error::Search with a typo does not find Interstellar"; exit 1; }

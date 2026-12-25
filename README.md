@@ -9,7 +9,7 @@ Every title is keyed by its IMDb id (`tt…`), so stream add-ons still match it,
 
 ## Catalogs
 
-Every list has a genre filter. Search runs through the two Classics lists.
+Every list has a genre filter. Search covers every title, not just the lists: it forgives typing mistakes, finds English and Hebrew names whichever language is installed, and puts the best-known titles first. Stremio shows its results under the first film list and the first series list, so a search costs two requests.
 
 | List | Source |
 | --- | --- |
@@ -43,9 +43,13 @@ Node 20 or newer, no dependencies. `PORT` and `USER_AGENT` can be set in the env
 
 Wikimedia's action API (`w/api.php`) rate-limits shared IPs hard, so this add-on reads Wikidata only through the query service (SPARQL, with search through its MWAPI bridge) and `Special:EntityData`, which the Wikimedia CDN caches. TVmaze allows 20 calls per 10 seconds; all responses are cached in memory for 1 to 24 hours.
 
-Lists (every catalog without a search term) are not built while Stremio waits. A GitHub Action (`.github/workflows/snapshot.yml`) runs `scripts/build-snapshot.js` once a day and on every change to `src/`. It publishes each list, already ranked, as one JSON file per language on the `data` branch. Each item holds only the IMDb id, name, poster link, year and genre keys. The add-on reads that file from GitHub's CDN, then filters by genre and pages through it in memory. Search and title details are still fetched live, because they depend on what the user asks for. Without a snapshot (a new language, or GitHub unreachable) the lists are built live as before. Set `SNAPSHOT_URL=off` to always build them live.
+Lists (every catalog without a search term) are not built while Stremio waits. A GitHub Action (`.github/workflows/snapshot.yml`) runs `scripts/build-snapshot.js` once a day and on every change to `src/`. It publishes each list, already ranked, as one JSON file per language on the `data` branch. Each item holds only the IMDb id, name, poster link, year and genre keys. The add-on reads that file from GitHub's CDN, then filters by genre and pages through it in memory. Title details come from files built ahead for listed and well-known titles, and live for the rest. Without a snapshot (a new language, or GitHub unreachable) the lists are built live as before. Set `SNAPSHOT_URL=off` to always build them live.
 
 **Genre pools.** A genre filter keeps going after a list's own titles of that genre run out: next come more titles of that genre from WikiMaze's own data (`snapshot/pools/<lang>/<type>-<genre>.json` on the `data` branch, see `src/pools.js`). Films are stored newest year first, best known first within a year. Each daily build refreshes the last three years and stores five more years back, until it reaches 1950. Until a year is stored, scrolling past the stored years asks Wikidata for it live, as many years as fit in about 8 seconds per page (cached afterwards). Series come from TVmaze's show index (up to 500 per genre, most popular first), refreshed daily.
+
+**Search index.** One compressed file, `snapshot/index.bin.gz`, holds the names, years and genres of every film and series with an IMDb id on Wikidata, plus TVmaze's shows (`src/harvest.js` collects them, `src/searchindex.js` writes and searches the file). A server downloads it on its first search and answers from memory. Wikidata and TVmaze are asked live only when the query ends with `!`, or for languages other than English and Hebrew.
+
+**No upkeep.** Each daily build asks Wikidata for the current list of titles, takes in new ones at once and refreshes one fourteenth of the rest. A step that fails keeps the previous day's data. `.github/workflows/health.yml` checks the site, the data's age and search, and GitHub emails the owner when a check fails.
 
 **Polite querying.** The build runs with `HTTP_GENTLE=1`: at most two parallel calls to Wikidata and to TVmaze, at least 500 ms between Wikidata calls and 600 ms between TVmaze calls (TVmaze allows 20 calls per 10 s). Every call sends a descriptive User-Agent, honours `Retry-After` and backs off on 429 and 5xx. A day's pool already built is copied, not fetched again.
 

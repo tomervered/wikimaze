@@ -106,7 +106,7 @@ async function route(req, res) {
     const search = extra && extra.includes('search=');
     // An empty list may only mean an upstream timed out: keep it briefly.
     if (!metas.length) return send(res, 200, { metas }, { maxAge: 60 });
-    return send(res, 200, { metas }, search ? { maxAge: 3600, stale: DAY } : { maxAge: 6 * 3600, stale: 7 * DAY });
+    return send(res, 200, { metas }, search ? { maxAge: 6 * 3600, stale: DAY } : { maxAge: 6 * 3600, stale: 7 * DAY });
   }
   if (parts[0] === 'meta' && parts.length === 3) {
     const [, type, id] = parts;
@@ -162,7 +162,7 @@ async function api(res, name, params, pathLang, pathRegion) {
     lists: x.seen ? Object.keys(x.seen) : undefined,
   }));
   return send(res, 200, { source, total: rows.length, skip, results, facets: source !== 'live' ? store.facets(rows) : undefined },
-    q ? { maxAge: 3600, stale: DAY } : { maxAge: 6 * 3600, stale: DAY });
+    q ? { maxAge: 6 * 3600, stale: DAY } : { maxAge: 6 * 3600, stale: DAY });
 }
 
 // Requests the home rows through the public URL, so Vercel's CDN holds a

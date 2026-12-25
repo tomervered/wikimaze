@@ -98,7 +98,7 @@ let indexOnce = null;
 function seriesIndex() {
   indexOnce =
     indexOnce ||
-    tvmaze.allShows().then((all) =>
+    tvmaze.allShowsOnce().then((all) =>
       all.filter((s) => s.externals && s.externals.imdb).sort((a, b) => (b.weight || 0) - (a.weight || 0))
     );
   return indexOnce;

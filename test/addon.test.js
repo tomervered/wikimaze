@@ -401,10 +401,7 @@ test('genre filter: list titles, then the genre pool, then older years live', as
   const e = (id, g, year, extra = {}) => ({ id, type: 'movie', name: id, poster: 'p', releaseInfo: String(year), year, g: [g], ...extra });
   const asked = [];
   const undo = [
-    stub(snapshot, 'load', async () => ({
-      titles: { tt1: e('tt1', 'western', 2026), tt2: e('tt2', 'drama', 2026) },
-      lists: { 'movie/wikimaze-trending': ['tt1', 'tt2'] },
-    })),
+    stub(snapshot, 'list', async () => [e('tt1', 'western', 2026), e('tt2', 'drama', 2026)]),
     stub(snapshot, 'pool', async () => ({
       built: '2026-11-25',
       deepest: 2017,
@@ -527,5 +524,140 @@ test('manifest and install page are cached for a day', async () => {
     assert.match(await head('/configure'), /max-age=86400/);
   } finally {
     server.close();
+  }
+});
+
+// ---- Search index ----
+
+const searchindex = require('../src/searchindex');
+const RECORDS = [
+  { t: 'tt0816692', fame: 120, en: 'Interstellar', he: 'בין כוכבים', y: 2014, g: ['scifi', 'drama'] },
+  { t: 'tt0068646', fame: 150, en: 'The Godfather', he: 'הסנדק', y: 1972, g: ['crime'] },
+  { t: 'tt0903747', series: true, fame: 110, en: 'Breaking Bad', he: 'שובר שורות', y: 2008, end: 2013, g: ['crime'], maze: 169, img: '1/2.jpg' },
+  { t: 'tt1160419', fame: 90, en: 'Dune', al: ['Dune: Part One'], y: 2021, g: ['scifi'] },
+  { t: 'tt0087182', fame: 60, en: 'Dune', y: 1984, g: ['scifi'] },
+  { t: 'tt0245429', fame: 100, en: 'Spirited Away', al: ['Sen to Chihiro no Kamikakushi'], y: 2001, g: ['animation'] },
+  { t: 'tt0108052', fame: 95, en: "Schindler's List", he: 'רשימת שינדלר', y: 1993, g: ['war'] },
+  { t: 'tt5074352', fame: 40, en: 'Dangal', y: 2016, in: 1 },
+  { t: 'tt9999999', fame: 0, en: 'Bad Breaks', y: 1990 },
+  { t: 'tt0145487', fame: 100, en: 'Spider-Man', y: 2002 },
+  { t: 'tt12345678', series: true, fame: 5, en: 'Still Going', y: 2024, running: true },
+];
+
+test('index: typos, both languages, other names, years; famous first', async () => {
+  const ix = await searchindex.open(searchindex.encode(RECORDS));
+  const ids = (q, o = {}) => ix.search(q, o).map((x) => x.id);
+  assert.strictEqual(ids('intersteler')[0], 'tt0816692');
+  assert.strictEqual(ids('brakin bad')[0], 'tt0903747');
+  assert.strictEqual(ids('הסנדק')[0], 'tt0068646');
+  assert.strictEqual(ids('סנדק', { lang: 'en' })[0], 'tt0068646');
+  assert.strictEqual(ids('spiderman')[0], 'tt0145487');
+  assert.strictEqual(ids('spider man')[0], 'tt0145487');
+  assert.strictEqual(ids('godfather')[0], 'tt0068646');
+  assert.strictEqual(ids('chihiro')[0], 'tt0245429');
+  assert.strictEqual(ids('schindlers list')[0], 'tt0108052');
+  assert.deepStrictEqual(ids('dune').slice(0, 2), ['tt1160419', 'tt0087182']);
+  assert.strictEqual(ids('dune 1984')[0], 'tt0087182');
+  assert.deepStrictEqual(ids('zzzzqqq'), []);
+  assert.deepStrictEqual(ids('!!'), []);
+  assert.deepStrictEqual(ids('bad', { type: 'series' }), ['tt0903747']);
+  assert.deepStrictEqual(ids('dune', { to: 1999 }), ['tt0087182']);
+  assert.deepStrictEqual(ids('dune', { genre: 'crime' }), []);
+  assert.deepStrictEqual(ids('dangal', { india: false }), []);
+});
+
+test('index: entries have the store shape, in the asked language', async () => {
+  const ix = await searchindex.open(searchindex.encode(RECORDS));
+  assert.deepStrictEqual(ix.get('tt0903747', 'he'), {
+    id: 'tt0903747', type: 'series', name: 'שובר שורות', en: 'Breaking Bad', year: 2008, releaseInfo: '2008-2013', g: ['crime'], maze: 169,
+    poster: 'https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg',
+  });
+  assert.strictEqual(ix.get('tt12345678', 'en').releaseInfo, '2024-');
+  assert.strictEqual(ix.get('tt1160419', 'he').name, 'Dune');
+  assert.strictEqual(ix.get('tt0000001', 'en'), null);
+  assert.strictEqual(ix.get('tt816692', 'en'), null);
+});
+
+test('typos: counted up to a limit, neighbours swapped are one', () => {
+  assert.strictEqual(searchindex.typos('batmna', 'batman', 2), 1);
+  assert.strictEqual(searchindex.typos('brakin', 'breaking', 2), 2);
+  assert.strictEqual(searchindex.typos('abcdef', 'uvwxyz', 2), 3);
+});
+
+test('search answers from the index; only "!" asks live', async () => {
+  const snapshot = require('../src/snapshot');
+  const ix = await searchindex.open(searchindex.encode(RECORDS));
+  let live = 0;
+  const undo = [
+    stub(snapshot, 'searchIndex', async () => ix),
+    stub(snapshot, 'titles', async () => ({
+      tt1160419: { id: 'tt1160419', type: 'movie', name: 'Dune', poster: 'stored', year: 2021, g: ['scifi'], seen: { x: '2026-12-01' } },
+      tt7: { id: 'tt7', type: 'movie', name: 'Dune Today', poster: 'p', year: 2026, g: [] },
+    })),
+    stub(wikidata, 'search', async () => (live++, [{ imdb: 'tt5', name: 'Found live', year: '2020' }])),
+  ];
+  try {
+    const rows = await addon.catalog('movie', 'wikimaze-trending', { search: 'dune' }, 'en');
+    assert.deepStrictEqual(rows.map((x) => x.id), ['tt1160419', 'tt0087182', 'tt7']);
+    assert.strictEqual(rows[0].poster, 'stored');
+    assert.deepStrictEqual(await addon.catalog('movie', 'wikimaze-trending', { search: 'dangal' }, 'en', 'in').then((r) => r.map((x) => x.id)), ['tt5074352']);
+    assert.strictEqual(live, 0);
+    const none = await addon.find('movie', 'wikimaze-library', { search: 'qqqqzzz' }, 'en');
+    assert.deepStrictEqual(none.rows, []);
+    assert.strictEqual(live, 0);
+    const forced = await addon.find('movie', 'wikimaze-library', { search: 'qqqqzzz!' }, 'en');
+    assert.deepStrictEqual(forced.rows.map((x) => x.id), ['tt5']);
+    assert.strictEqual(live, 1);
+  } finally {
+    undo.forEach((u) => u());
+  }
+});
+
+test('only one film list and one series list are searchable, whatever is installed', () => {
+  const searchable = (m) => m.catalogs.filter((c) => c.extra.some((e) => e.name === 'search')).map((c) => `${c.type}/${c.id}`);
+  assert.deepStrictEqual(searchable(addon.manifest('en')), ['movie/wikimaze-trending', 'series/wikimaze-trending']);
+  assert.deepStrictEqual(searchable(addon.manifest('he', 'ca')), ['movie/wikimaze-popular', 'series/wikimaze-classics']);
+});
+
+test('harvest: new titles first, a share of the rest each day; TVmaze joined by IMDb id', () => {
+  const harvest = require('../src/harvest');
+  const day = 14 * 100 + 3;
+  const ids = [
+    { q: 'Q3', t: 'tt0000003', s: 1 }, // its turn (3 % 14)
+    { q: 'Q4', t: 'tt0000004', s: 9 }, // not its turn
+    { q: 'Q5', t: 'tt0000005', s: 9 }, // overdue
+    { q: 'Q6', t: 'tt0000006', s: 2 }, // new
+    { q: 'Q7', t: 'tt0000007', s: 5 }, // new, better known
+  ];
+  const known = new Map([['Q3', { t: 'tt0000003', u: day - 14 }], ['Q4', { t: 'tt0000004', u: day - 1 }], ['Q5', { t: 'tt0000005', u: day - 99 }]]);
+  assert.deepStrictEqual(harvest.due(ids, known, day).map((x) => x.q), ['Q7', 'Q6', 'Q5', 'Q3']);
+
+  const stored = new Map([['Q1079', harvest.record({ q: 'Q1079', t: 'tt0903747' }, { en: 'Breaking Bad', he: 'שובר שורות', other: ['breaking bad', 'BrBa'], genres: [], year: 2008 }, day)]]);
+  assert.deepStrictEqual(stored.get('Q1079').al, ['BrBa']);
+  const shows = [
+    { id: 169, name: 'Breaking Bad', externals: { imdb: 'tt0903747' }, weight: 99, premiered: '2008-01-20', ended: '2013-09-29', status: 'Ended', genres: ['Crime'], image: { medium: 'https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg' } },
+    { id: 5, name: 'Only TVmaze', externals: { imdb: 'tt7654321' }, weight: 55, premiered: '2025-01-01', status: 'Running', genres: [] },
+    { id: 6, name: 'No id', externals: {} },
+  ];
+  const rows = harvest.rows([{ q: 'Q1079', t: 'tt0903747', s: 100, series: true }], stored, shows);
+  assert.deepStrictEqual(rows.map((r) => [r.t, r.series, r.fame, r.img, r.maze]), [['tt0903747', true, 100, '1/2.jpg', 169], ['tt7654321', true, 10, undefined, 5]]);
+});
+
+test('harvest: a broken answer keeps the previous index', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const harvest = require('../src/harvest');
+  const prev = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-prev-'));
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'wm-out-'));
+  fs.writeFileSync(path.join(prev, harvest.INDEX), 'yesterday');
+  const undo = [stub(wikidata, 'allTitles', async () => { throw new Error('HTTP 502'); })];
+  try {
+    assert.strictEqual(await harvest.build(prev, out, 1000), null);
+    assert.strictEqual(fs.readFileSync(path.join(out, harvest.INDEX), 'utf8'), 'yesterday');
+  } finally {
+    undo.forEach((u) => u());
+    fs.rmSync(prev, { recursive: true });
+    fs.rmSync(out, { recursive: true });
   }
 });

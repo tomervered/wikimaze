@@ -124,7 +124,9 @@ async function fetchOnce(url, accept, body, timeout) {
 // Fetch JSON with caching. Failed requests are not cached. Returns null on 404.
 // `body` (a form-encoded string) makes it a POST, for queries too long for a
 // URL; the body is part of the cache key.
-function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeout = DEFAULT_TIMEOUT } = {}) {
+function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeout = DEFAULT_TIMEOUT, keep = true } = {}) {
+  // Big one-time answers of the snapshot build are not worth remembering.
+  if (!keep) return fetchOnce(url, accept, body, timeout * TIMEOUT_SCALE);
   const now = Date.now();
   const key = body ? `${url}\n${body}` : url;
   const hit = cache.get(key);

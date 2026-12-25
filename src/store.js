@@ -84,11 +84,13 @@ function withHistory(titles, key, current) {
   return [...current, ...past.map((e) => e.id)];
 }
 
-// Lower-case, accents and punctuation removed: "Amélie!" -> "amelie".
+// Lower-case, accents, Hebrew vowel points and punctuation removed:
+// "Amélie!" -> "amelie". Apostrophes go without leaving a gap, so
+// "Schindler's" and "schindlers" are the same word.
 function norm(s) {
   return String(s || '')
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/\p{M}|['’‘`´׳״"]/gu, '')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();

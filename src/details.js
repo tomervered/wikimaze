@@ -1,5 +1,5 @@
 // Prebuilt title details: what Wikidata knows about every title in the
-// store, one small file per title and language on the `data` branch:
+// store and every well-known title of the search index (FAMOUS), one small file per title and language on the `data` branch:
 //   snapshot/details/<lang>/<tt>.json   { type, mazeId, ...wikidata.details }
 //   snapshot/details/<lang>/index.json  { tt: 'YYYY-MM-DD' built }
 // A title page then needs no Wikidata query at all, so a crowd (or a
@@ -18,6 +18,11 @@ const tvmaze = require('./tvmaze');
 
 const REFRESH_DAYS = 30;
 const BATCH = 50;
+// Wikipedia editions from which a title is built ahead,
+// and the lower mark at which a built one is let go, so a title on the edge
+// doesn't come and go.
+const FAMOUS = 10;
+const FAMOUS_KEEP = 7;
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -48,7 +53,7 @@ function due(titles, indexes, now = today()) {
     if (!oldest) fresh.push(e);
     else if (oldest < cutoff) stale.push({ e, oldest });
   }
-  fresh.sort((a, b) => lastSeen(b).localeCompare(lastSeen(a)));
+  fresh.sort((a, b) => lastSeen(b).localeCompare(lastSeen(a)) || (b.fame || 0) - (a.fame || 0));
   stale.sort((a, b) => a.oldest.localeCompare(b.oldest));
   return [...fresh, ...stale.map((x) => x.e)];
 }
@@ -65,22 +70,34 @@ async function mazeId(imdb) {
 }
 
 // Builds and carries over the details files for `langs`.
-// `titles` is the title store ({ tt: entry }); budgetMs bounds the run.
-async function buildAll(langs, titles, previousDir, outDir, budgetMs, log = () => {}) {
+// `store` is the title store ({ tt: entry }); `famous` the search index's
+// rows (harvest.js), or null when there are none today, and then every file
+// already built stays. budgetMs bounds the run.
+async function buildAll(langs, store, famous, previousDir, outDir, budgetMs, log = () => {}) {
   const started = Date.now();
+  const titles = { ...store };
+  const keep = new Set(Object.keys(store));
+  for (const r of famous || []) {
+    if (r.wiki >= FAMOUS_KEEP) keep.add(r.t);
+    if (r.wiki >= FAMOUS && !titles[r.t]) titles[r.t] = { id: r.t, type: r.series ? 'series' : 'movie', fame: r.fame };
+  }
   const indexes = {};
   for (const lang of langs) {
     const dir = path.join(outDir, 'details', lang);
     fs.mkdirSync(dir, { recursive: true });
     const prev = previousDir ? readIndex(previousDir, lang) : {};
     indexes[lang] = {};
-    // Carry over every title still in the store.
+    // Carry over every title still wanted.
     for (const [id, date] of Object.entries(prev)) {
-      if (!titles[id]) continue;
+      if (famous && !keep.has(id)) continue;
       const from = path.join(previousDir, 'details', lang, `${id}.json`);
       if (fs.existsSync(from)) fs.copyFileSync(from, path.join(dir, `${id}.json`));
       indexes[lang][id] = date;
     }
+  }
+  // Built ones between the two marks are refreshed in their turn as well.
+  for (const r of famous || []) {
+    if (!titles[r.t] && indexes[langs[0]][r.t]) titles[r.t] = { id: r.t, type: r.series ? 'series' : 'movie', fame: r.fame };
   }
   const todo = due(titles, langs.map((l) => indexes[l]));
   let built = 0;

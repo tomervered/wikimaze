@@ -43,13 +43,20 @@ function manifest(lang, lists = null, region = null) {
   const flags = lists || DEFAULT_FLAGS;
   const keep = new Set([...flags].flatMap((f) => [].concat(LIST_FLAGS[f] || [])));
   const catalogs = m.catalogs.filter((c) => keep.has(c.id));
-  return lists ? { ...m, id: `${m.id}.${[...lists].sort().join('')}`, catalogs } : { ...m, catalogs };
+  // Every list finds the same titles, and Stremio asks each searchable list
+  // on its own: only the first film list and the first series list take part,
+  // so a search costs two requests, not nine.
+  const first = new Set(m.types.map((t) => catalogs.find((c) => c.type === t)));
+  const shown = catalogs.map((c) => (first.has(c) ? c : { ...c, extra: c.extra.filter((e) => e.name !== 'search') }));
+  return lists
+    ? { ...m, id: `${m.id}.${[...lists].sort().join('')}`, catalogs: shown }
+    : { ...m, catalogs: shown };
 }
 
 function fullManifest(lang) {
   const suffix = lang === 'en' ? '' : ` (${lang})`;
-  // Every list can be searched (Stremio's search bar shows one row per
-  // list) and filtered by genre and year in Discover.
+  // Every list can be filtered by genre and year in Discover. manifest()
+  // leaves search on one list per type.
   const extras = (type, source) => [
     genreExtra(type, lang, source),
     { name: 'year', options: store.yearOptions() },
@@ -175,6 +182,24 @@ function live(type, q, lang, india = false) {
   return type === 'movie' ? searchMovies(q, lang, india) : searchSeries(q, lang, india);
 }
 
+// Search in the index of every title (searchindex.js), or null when there is
+// no index (then the caller asks the sources live). No match is an answer
+// too: the index has what Wikidata and TVmaze have, a day old at most, so
+// nonsense searches never reach them. A query ending in "!" still does.
+// Titles the store also has keep the store's extras (lists, dates, picture),
+// and ones so new that only the store has them come last.
+const FEW = 5;
+async function indexSearch(type, q, lang, filters) {
+  const [ix, titles] = await Promise.all([snapshot.searchIndex(lang), snapshot.titles(lang)]);
+  if (!ix) return null;
+  const rows = ix.search(q, { ...filters, lang }).map((x) => ({ ...x, ...((titles || {})[x.id] || {}) }));
+  if (rows.length < FEW && titles) {
+    const have = new Set(rows.map((x) => x.id));
+    rows.push(...store.query(titles, filters).filter((x) => !have.has(x.id)));
+  }
+  return rows;
+}
+
 // Rows for one catalog: a list (or the whole store) filtered by genre, year
 // and search text. Shared by Stremio catalogs and the JSON search API.
 //   returns { rows: store entries or previews, source: 'store' | 'live' }
@@ -198,6 +223,12 @@ async function findAll(type, id, extra, lang, region = null) {
     from: extra.from ? Number(extra.from) : years && years[0],
     to: extra.to ? Number(extra.to) : years && years[1],
   };
+
+  const known = id === 'wikimaze-library' || lists.LISTS.includes(`${type}/${id}`);
+  if (q && known) {
+    const rows = await indexSearch(type, q, lang, { ...filters, india });
+    if (rows) return { rows, source: 'store' };
+  }
 
   if (id === 'wikimaze-library') {
     const titles = await snapshot.titles(lang);
@@ -427,10 +458,14 @@ async function meta(type, id, lang) {
   return storedMeta(type, imdb, lang);
 }
 
-// A short meta from the title store, marked `partial` so it is cached briefly.
+// A short meta from the title store or the search index, marked `partial` so it is cached briefly.
 async function storedMeta(type, imdb, lang) {
   const titles = await snapshot.titles(lang).catch(() => null);
-  const e = titles && titles[imdb];
+  let e = titles && titles[imdb];
+  if (!e) {
+    const ix = await snapshot.searchIndex(lang).catch(() => null);
+    e = ix && ix.get(imdb, lang);
+  }
   if (!e || e.type !== type) return null;
   return {
     id: imdb,

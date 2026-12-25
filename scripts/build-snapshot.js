@@ -17,10 +17,15 @@ const wikidata = require('../src/wikidata');
 const { REGIONS } = require('../src/trending');
 const pools = require('../src/pools');
 const details = require('../src/details');
+const harvest = require('../src/harvest');
 
 // TVmaze lookups per run for series that have none yet (TVmaze allows 20
 // calls per 10 s; the store keeps the answer, so later runs skip them).
 const MAZE_LOOKUPS = 600;
+
+// Minutes the search index's Wikidata questions may take. The first run or two
+// ask about every title, best known first; later runs need a few minutes.
+const HARVEST_BUDGET_MIN = Number(process.env.HARVEST_BUDGET_MIN) || 45;
 
 // Minutes the prebuilt title details (src/details.js) may take per run; the
 // titles not reached wait for the next run and are looked up live meanwhile.
@@ -126,7 +131,9 @@ async function main() {
         `${(fs.statSync(file).size / 1024).toFixed(0)} KB`
     );
   }
-  const d = await details.buildAll(allLangs, allTitles, previousDir, outDir, DETAILS_BUDGET_MIN * 60000, (m) =>
+  // The search index over every title (src/harvest.js).
+  const all = await harvest.build(previousDir, outDir, HARVEST_BUDGET_MIN * 60000, (m) => console.log(`index: ${m}`));
+  const d = await details.buildAll(allLangs, allTitles, all, previousDir, outDir, DETAILS_BUDGET_MIN * 60000, (m) =>
     console.error(`details ${m}`)
   );
   console.log(
