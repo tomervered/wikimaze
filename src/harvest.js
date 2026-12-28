@@ -21,6 +21,7 @@ const searchindex = require('./searchindex');
 
 const SOURCE = 'titles.jsonl.gz';
 const INDEX = 'index.bin.zst';
+const OLD_INDEX = 'index.bin.gz'; // 0.3.0's, kept until a build succeeds
 const INFO = 'index.json';
 const REFRESH_DAYS = 14;
 const BATCH = 800;
@@ -196,7 +197,7 @@ async function build(previousDir, outDir, budgetMs, stores = {}, log = () => {})
     return list;
   } catch (err) {
     log(`FAILED (${err.message}); keeping the previous index`);
-    for (const f of [SOURCE, INDEX, INFO]) {
+    for (const f of [SOURCE, INDEX, OLD_INDEX, INFO]) {
       const from = path.join(previousDir || '', f);
       if (previousDir && fs.existsSync(from)) fs.copyFileSync(from, path.join(outDir, f));
     }

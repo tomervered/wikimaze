@@ -578,6 +578,52 @@ test('index: entries have the store shape, in the asked language', async () => {
   assert.strictEqual(ix.get('tt816692', 'en'), null);
 });
 
+test('index: the previous version of the file still opens, from its old name', async () => {
+  const zlib = require('node:zlib');
+  const now = await searchindex.open(searchindex.encode(RECORDS));
+  // Version 1: gzip, and whole positions instead of gaps.
+  const c = now.col;
+  const lists = now.words.map((w, v) => {
+    const out = [];
+    for (let p = c.postAt[v], i = 0; p < c.postAt[v + 1]; p++) out.push((i += c.post[p])); // all under 128 here
+    return out;
+  });
+  const old = { ...c, post: Uint32Array.from(lists.flat()), postAt: Uint32Array.from([0, ...lists.map((_, i) => lists.slice(0, i + 1).flat().length)]) };
+  const head = { version: 1, count: now.count, genres: now.genreKeys, sections: {} };
+  const parts = [];
+  let at = 0;
+  for (const [name, d] of Object.entries(old)) {
+    const pad = (4 - (d.byteLength % 4)) % 4;
+    head.sections[name] = [d.constructor.name, at, d.length];
+    parts.push(Buffer.from(d.buffer, d.byteOffset, d.byteLength), Buffer.alloc(pad));
+    at += d.byteLength + pad;
+  }
+  const json = JSON.stringify(head).padEnd(4000);
+  const size = Buffer.alloc(4);
+  size.writeUInt32LE(4000);
+  const file = zlib.gzipSync(Buffer.concat([size, Buffer.from(json), ...parts]));
+
+  const asked = [];
+  const undo = stub(globalThis, 'fetch', async (url) => {
+    asked.push(url.split('/').pop());
+    return url.endsWith('.gz') ? new Response(file) : new Response('', { status: 404 });
+  });
+  const path = require.resolve('../src/snapshot');
+  const loaded = require.cache[path];
+  delete require.cache[path];
+  process.env.SNAPSHOT_URL = 'http://snapshot.test';
+  try {
+    const ix = await require('../src/snapshot').searchIndex('en');
+    assert.deepStrictEqual(asked, ['index.bin.zst', 'index.bin.gz']);
+    for (const q of ['intersteler', 'dune', 'brakin bad', 'הסנדק']) assert.deepStrictEqual(ix.search(q), now.search(q));
+    assert.strictEqual(ix.search('intersteler')[0].id, 'tt0816692');
+  } finally {
+    undo();
+    process.env.SNAPSHOT_URL = 'off';
+    require.cache[path] = loaded;
+  }
+});
+
 test('typos: counted up to a limit, neighbours swapped are one', () => {
   assert.strictEqual(searchindex.typos('batmna', 'batman', 2), 1);
   assert.strictEqual(searchindex.typos('brakin', 'breaking', 2), 2);

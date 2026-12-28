@@ -98,11 +98,15 @@ let index = null;
 let indexLoad = null;
 let indexNext = 0; // when to ask for the file again
 
-async function fetchIndex() {
-  const res = await fetch(`${BASE}/index.bin.zst`, {
+// The second is WikiMaze 0.3.0's, there until a build has made the first.
+const INDEX_FILES = ['index.bin.zst', 'index.bin.gz'];
+
+async function fetchIndex([name, ...older] = INDEX_FILES) {
+  const res = await fetch(`${BASE}/${name}`, {
     headers: { 'User-Agent': USER_AGENT },
     signal: AbortSignal.timeout(INDEX_TIMEOUT),
   });
+  if (res.status === 404 && older.length) return fetchIndex(older);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return searchindex.open(Buffer.from(await res.arrayBuffer()));
 }

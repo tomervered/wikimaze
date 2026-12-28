@@ -171,18 +171,29 @@ function joinBytes(buffers) {
 const TYPES = { Uint8Array, Uint16Array, Uint32Array };
 
 async function open(file) {
-  const raw = await promisify(zlib.zstdDecompress)(file);
+  const gzip = file[0] === 0x1f; // version 1
+  const raw = await promisify(gzip ? zlib.gunzip : zlib.zstdDecompress)(file);
   // Own, aligned memory: number columns can't start at an odd address.
   const bytes = raw.byteOffset % 4 ? new Uint8Array(raw) : raw;
   const jsonSize = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
   const head = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset + 4, jsonSize).toString());
-  if (head.version !== VERSION) throw new Error(`index version ${head.version}`);
+  if (head.version !== VERSION && head.version !== 1) throw new Error(`index version ${head.version}`);
   const start = bytes.byteOffset + 4 + jsonSize;
   const col = {};
   for (const [name, [type, at, length]] of Object.entries(head.sections)) {
     col[name] = new TYPES[type](bytes.buffer, start + at, length);
   }
+  if (head.version === 1) packPositions(col);
   return new SearchIndex(head, col);
+}
+
+// Version 1 (WikiMaze 0.3.0) kept whole positions. Read so that search goes on
+// between a deploy and the first build that writes the current version.
+function packPositions(col) {
+  const lists = Array.from({ length: col.postAt.length - 1 }, (_, w) => gaps(col.post.subarray(col.postAt[w], col.postAt[w + 1])));
+  const { blob, offsets } = joinBytes(lists);
+  col.post = blob;
+  col.postAt = offsets;
 }
 
 class SearchIndex {
