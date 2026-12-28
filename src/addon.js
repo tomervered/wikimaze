@@ -186,18 +186,11 @@ function live(type, q, lang, india = false) {
 // no index (then the caller asks the sources live). No match is an answer
 // too: the index has what Wikidata and TVmaze have, a day old at most, so
 // nonsense searches never reach them. A query ending in "!" still does.
-// Titles the store also has keep the store's extras (lists, dates, picture),
-// and ones so new that only the store has them come last.
-const FEW = 5;
-async function indexSearch(type, q, lang, filters) {
-  const [ix, titles] = await Promise.all([snapshot.searchIndex(lang), snapshot.titles(lang)]);
-  if (!ix) return null;
-  const rows = ix.search(q, { ...filters, lang }).map((x) => ({ ...x, ...((titles || {})[x.id] || {}) }));
-  if (rows.length < FEW && titles) {
-    const have = new Set(rows.map((x) => x.id));
-    rows.push(...store.query(titles, filters).filter((x) => !have.has(x.id)));
-  }
-  return rows;
+// The build puts the store's titles in the index too, so the store itself is
+// not needed here.
+async function indexSearch(q, lang, filters) {
+  const ix = await snapshot.searchIndex(lang);
+  return ix && ix.search(q, { ...filters, lang });
 }
 
 // Rows for one catalog: a list (or the whole store) filtered by genre, year
@@ -226,7 +219,7 @@ async function findAll(type, id, extra, lang, region = null) {
 
   const known = id === 'wikimaze-library' || lists.LISTS.includes(`${type}/${id}`);
   if (q && known) {
-    const rows = await indexSearch(type, q, lang, { ...filters, india });
+    const rows = await indexSearch(q, lang, { ...filters, india });
     if (rows) return { rows, source: 'store' };
   }
 
@@ -297,8 +290,21 @@ async function find(type, id, extra, lang, region = null) {
   return { ...res, rows: res.rows.filter((x) => !x.in) };
 }
 
+// A page of a list as the build cut it, or null when the request filters or
+// searches, or the build has no such file. Region India sees more titles, and
+// only its own Trending list is cut that way.
+async function readyPage(type, id, extra, lang, region, skip) {
+  if (extra.search || extra.genre || extra.year || skip < 0 || skip % PAGE) return null;
+  if (!lists.LISTS.includes(`${type}/${id}`)) return null;
+  const r = id === 'wikimaze-trending' && REGIONS.includes(region) ? region : null;
+  if (region === 'in' && !r) return null;
+  return snapshot.page(type, id, lang, r, skip / PAGE);
+}
+
 async function catalog(type, id, extra, lang, region = null) {
   const skip = Number(extra.skip) || 0;
+  const ready = await readyPage(type, id, extra, lang, region, skip);
+  if (ready) return ready;
   const { rows } = await find(type, id, extra, lang, region);
   return rows.slice(skip, skip + PAGE).map((x) => (x.poster !== undefined && x.g !== undefined ? store.preview(x) : x));
 }
@@ -484,6 +490,7 @@ async function storedMeta(type, imdb, lang) {
 }
 
 module.exports = {
+  PAGE,
   LIST_FLAGS,
   DEFAULT_FLAGS,
   find,

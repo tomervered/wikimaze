@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Builds every browsable list for each language, merges them into the title
-// store and writes <outDir>/<lang>.json (see src/store.js, src/snapshot.js).
+// store and writes <outDir>/<lang>.json and each list's pages
+// (see src/store.js, src/snapshot.js).
 // Run by .github/workflows/snapshot.yml; also works locally:
 //   node scripts/build-snapshot.js out en he
 // PREVIOUS_DIR holds the previous files: the store grows from them, and a
@@ -11,6 +12,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const lists = require('../src/lists');
 const store = require('../src/store');
+const snapshot = require('../src/snapshot');
+const { PAGE } = require('../src/addon');
 const tvmaze = require('../src/tvmaze');
 const genres = require('../src/genres');
 const wikidata = require('../src/wikidata');
@@ -42,6 +45,17 @@ function readPrevious(dir, lang) {
   }
 }
 
+// Every list cut into ready pages (snapshot.page), so a home row costs a
+// server one small file.
+function writePages(outDir, lang, snap) {
+  fs.mkdirSync(path.join(outDir, 'pages', lang), { recursive: true });
+  for (const key of Object.keys(snap.lists)) {
+    store.pages(snap, key, PAGE).forEach((metas, n) => {
+      fs.writeFileSync(path.join(outDir, snapshot.pageFile(lang, key, n)), JSON.stringify(metas));
+    });
+  }
+}
+
 // Series genres from TVmaze, which tags Breaking Bad "Drama, Crime,
 // Thriller" where Wikidata adds "black comedy television series".
 async function addMazeGenres(titles, ids) {
@@ -67,6 +81,7 @@ async function main() {
   let total = 0;
   const allLangs = langs.length ? langs : ['en', 'he'];
   const allTitles = {};
+  const stores = {};
 
   for (const lang of allLangs) {
     const previous = readPrevious(previousDir, lang);
@@ -124,6 +139,8 @@ async function main() {
     const sizes = await pools.buildAll(lang, previousDir, outDir, lists, (m) => console.error(`${lang} pool ${m}`));
     console.log(`${lang} pools: ${sizes.movie} films, ${sizes.series} series in ${Date.now() - started} ms`);
     Object.assign(allTitles, merged.titles);
+    stores[lang] = merged.titles;
+    writePages(outDir, lang, merged);
     const file = path.join(outDir, `${lang}.json`);
     fs.writeFileSync(file, JSON.stringify({ built: new Date().toISOString(), ...merged }));
     console.log(
@@ -132,7 +149,7 @@ async function main() {
     );
   }
   // The search index over every title (src/harvest.js).
-  const all = await harvest.build(previousDir, outDir, HARVEST_BUDGET_MIN * 60000, (m) => console.log(`index: ${m}`));
+  const all = await harvest.build(previousDir, outDir, HARVEST_BUDGET_MIN * 60000, stores, (m) => console.log(`index: ${m}`));
   const d = await details.buildAll(allLangs, allTitles, all, previousDir, outDir, DETAILS_BUDGET_MIN * 60000, (m) =>
     console.error(`details ${m}`)
   );

@@ -590,16 +590,12 @@ test('search answers from the index; only "!" asks live', async () => {
   let live = 0;
   const undo = [
     stub(snapshot, 'searchIndex', async () => ix),
-    stub(snapshot, 'titles', async () => ({
-      tt1160419: { id: 'tt1160419', type: 'movie', name: 'Dune', poster: 'stored', year: 2021, g: ['scifi'], seen: { x: '2026-12-01' } },
-      tt7: { id: 'tt7', type: 'movie', name: 'Dune Today', poster: 'p', year: 2026, g: [] },
-    })),
+    stub(snapshot, 'titles', async () => assert.fail('a search needs no list file')),
     stub(wikidata, 'search', async () => (live++, [{ imdb: 'tt5', name: 'Found live', year: '2020' }])),
   ];
   try {
     const rows = await addon.catalog('movie', 'wikimaze-trending', { search: 'dune' }, 'en');
-    assert.deepStrictEqual(rows.map((x) => x.id), ['tt1160419', 'tt0087182', 'tt7']);
-    assert.strictEqual(rows[0].poster, 'stored');
+    assert.deepStrictEqual(rows.map((x) => x.id), ['tt1160419', 'tt0087182']);
     assert.deepStrictEqual(await addon.catalog('movie', 'wikimaze-trending', { search: 'dangal' }, 'en', 'in').then((r) => r.map((x) => x.id)), ['tt5074352']);
     assert.strictEqual(live, 0);
     const none = await addon.find('movie', 'wikimaze-library', { search: 'qqqqzzz' }, 'en');
@@ -641,6 +637,85 @@ test('harvest: new titles first, a share of the rest each day; TVmaze joined by 
   ];
   const rows = harvest.rows([{ q: 'Q1079', t: 'tt0903747', s: 100, series: true }], stored, shows);
   assert.deepStrictEqual(rows.map((r) => [r.t, r.series, r.fame, r.img, r.maze]), [['tt0903747', true, 100, '1/2.jpg', 169], ['tt7654321', true, 10, undefined, 5]]);
+});
+
+test('harvest: titles only the lists have are searchable too', () => {
+  const { storeOnly } = require('../src/harvest');
+  const e = (o) => ({ type: 'series', poster: 'p', g: ['crime'], in: false, ...o });
+  const rows = storeOnly([{ t: 'tt0903747' }], {
+    en: { tt0903747: e({ id: 'tt0903747', name: 'Known' }), tt0214341: e({ id: 'tt0214341', name: 'Dragon Ball Z', releaseInfo: '1989-1996', year: 1989 }) },
+    he: { tt0214341: e({ id: 'tt0214341', name: 'דרגון בול זי', en: 'Dragon Ball Z', releaseInfo: '1989-1996' }), tt5: e({ id: 'tt5', name: 'רצה', en: 'Running', releaseInfo: '2024-', in: true }) },
+  });
+  assert.deepStrictEqual(rows.map((r) => [r.t, r.en, r.he, r.y, r.end, r.running, r.in]), [
+    ['tt0214341', 'Dragon Ball Z', 'דרגון בול זי', 1989, 1996, undefined, undefined],
+    ['tt5', 'Running', 'רצה', 2024, undefined, true, 1],
+  ]);
+});
+
+test('list pages: rows without filters come from their own small file', async () => {
+  const store = require('../src/store');
+  const snapshot = require('../src/snapshot');
+  const e = (id, o = {}) => ({ id, type: 'movie', name: id, poster: 'p', releaseInfo: '2020', year: 2020, g: ['drama'], seen: {}, ...o });
+  const all = [e('tt1'), e('tt2', { in: true }), e('tt3'), e('tt4')];
+  // A film list may hold a title that is a series elsewhere: it is left out.
+  const titles = Object.fromEntries([...all, e('tt6', { type: 'series' })].map((x) => [x.id, x]));
+  const ids = ['tt1', 'tt6', 'tt2', 'tt3', 'tt4'];
+  const snap = { titles, lists: { 'movie/x': ids, 'movie/x@in': ids } };
+  assert.deepStrictEqual(store.pages(snap, 'movie/x', 2).map((p) => p.map((x) => x.id)), [['tt1', 'tt3'], ['tt4'], []]);
+  assert.deepStrictEqual(store.pages(snap, 'movie/x@in', 2).map((p) => p.length), [2, 2, 0]);
+  assert.strictEqual(snapshot.pageFile('he', 'movie/x@in', 1), 'pages/he/movie-x@in-1.json');
+  assert.deepStrictEqual(Object.keys(store.pages(snap, 'movie/x', 2)[0][0]), ['id', 'type', 'name', 'poster', 'releaseInfo']);
+
+  const asked = [];
+  let whole = 0;
+  const undo = [
+    stub(snapshot, 'page', async (...a) => (asked.push(a.join(' ')), a[4] < 3 ? [{ id: `page${a[4]}` }] : null)),
+    stub(snapshot, 'list', async () => (whole++, all)),
+    stub(snapshot, 'pool', async () => null),
+  ];
+  try {
+    const ids = async (...a) => (await addon.catalog('movie', ...a)).map((x) => x.id);
+    assert.deepStrictEqual(await ids('wikimaze-trending', {}, 'en'), ['page0']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '200' }, 'he', 'il'), ['page2']);
+    assert.deepStrictEqual(await ids('wikimaze-popular', {}, 'en', 'il'), ['page0']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', {}, 'en', 'in'), ['page0']);
+    assert.strictEqual(whole, 0);
+    // No file, a filter, an odd skip, or India's view of a shared list.
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '300' }, 'en'), []);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { genre: 'Drama' }, 'en'), ['tt1', 'tt3', 'tt4']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '1' }, 'en'), ['tt3', 'tt4']);
+    assert.deepStrictEqual(await ids('wikimaze-popular', {}, 'en', 'in'), ['tt1', 'tt2', 'tt3', 'tt4']);
+    assert.strictEqual(whole, 4);
+    assert.deepStrictEqual(asked, [
+      'movie wikimaze-trending en  0',
+      'movie wikimaze-trending he il 2',
+      'movie wikimaze-popular en  0',
+      'movie wikimaze-trending en in 0',
+      'movie wikimaze-trending en  3',
+    ]);
+  } finally {
+    undo.forEach((u) => u());
+  }
+});
+
+test('cache times: film pages a week, series pages 12 hours, lists under a day', async () => {
+  const snapshot = require('../src/snapshot');
+  const base = { genres: [], cast: [], director: [], writer: [], country: [], qid: 'Q1', name: 'X' };
+  const undo = [
+    stub(snapshot, 'details', async (lang, id) => (id === 'tt1' ? { type: 'movie', ...base } : { type: 'series', mazeId: null, ...base })),
+    stub(snapshot, 'page', async () => [{ id: 'tt1' }]),
+  ];
+  const server = createServer().listen(0);
+  const port = server.address().port;
+  const age = (p) => new Promise((resolve) => http.get({ port, path: p }, (res) => { res.resume(); resolve(Number(/max-age=(\d+)/.exec(res.headers['cache-control'])[1]) / 3600); }));
+  try {
+    assert.strictEqual(await age('/meta/movie/tt1.json'), 168);
+    assert.strictEqual(await age('/meta/series/tt2.json'), 12);
+    assert.strictEqual(await age('/catalog/movie/wikimaze-trending.json'), 20);
+  } finally {
+    undo.forEach((u) => u());
+    server.close();
+  }
 });
 
 test('harvest: a broken answer keeps the previous index', async () => {
