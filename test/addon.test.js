@@ -578,6 +578,52 @@ test('index: entries have the store shape, in the asked language', async () => {
   assert.strictEqual(ix.get('tt816692', 'en'), null);
 });
 
+test('index: the previous version of the file still opens, from its old name', async () => {
+  const zlib = require('node:zlib');
+  const now = await searchindex.open(searchindex.encode(RECORDS));
+  // Version 1: gzip, and whole positions instead of gaps.
+  const c = now.col;
+  const lists = now.words.map((w, v) => {
+    const out = [];
+    for (let p = c.postAt[v], i = 0; p < c.postAt[v + 1]; p++) out.push((i += c.post[p])); // all under 128 here
+    return out;
+  });
+  const old = { ...c, post: Uint32Array.from(lists.flat()), postAt: Uint32Array.from([0, ...lists.map((_, i) => lists.slice(0, i + 1).flat().length)]) };
+  const head = { version: 1, count: now.count, genres: now.genreKeys, sections: {} };
+  const parts = [];
+  let at = 0;
+  for (const [name, d] of Object.entries(old)) {
+    const pad = (4 - (d.byteLength % 4)) % 4;
+    head.sections[name] = [d.constructor.name, at, d.length];
+    parts.push(Buffer.from(d.buffer, d.byteOffset, d.byteLength), Buffer.alloc(pad));
+    at += d.byteLength + pad;
+  }
+  const json = JSON.stringify(head).padEnd(4000);
+  const size = Buffer.alloc(4);
+  size.writeUInt32LE(4000);
+  const file = zlib.gzipSync(Buffer.concat([size, Buffer.from(json), ...parts]));
+
+  const asked = [];
+  const undo = stub(globalThis, 'fetch', async (url) => {
+    asked.push(url.split('/').pop());
+    return url.endsWith('.gz') ? new Response(file) : new Response('', { status: 404 });
+  });
+  const path = require.resolve('../src/snapshot');
+  const loaded = require.cache[path];
+  delete require.cache[path];
+  process.env.SNAPSHOT_URL = 'http://snapshot.test';
+  try {
+    const ix = await require('../src/snapshot').searchIndex('en');
+    assert.deepStrictEqual(asked, ['index.bin.zst', 'index.bin.gz']);
+    for (const q of ['intersteler', 'dune', 'brakin bad', 'הסנדק']) assert.deepStrictEqual(ix.search(q), now.search(q));
+    assert.strictEqual(ix.search('intersteler')[0].id, 'tt0816692');
+  } finally {
+    undo();
+    process.env.SNAPSHOT_URL = 'off';
+    require.cache[path] = loaded;
+  }
+});
+
 test('typos: counted up to a limit, neighbours swapped are one', () => {
   assert.strictEqual(searchindex.typos('batmna', 'batman', 2), 1);
   assert.strictEqual(searchindex.typos('brakin', 'breaking', 2), 2);
@@ -590,16 +636,12 @@ test('search answers from the index; only "!" asks live', async () => {
   let live = 0;
   const undo = [
     stub(snapshot, 'searchIndex', async () => ix),
-    stub(snapshot, 'titles', async () => ({
-      tt1160419: { id: 'tt1160419', type: 'movie', name: 'Dune', poster: 'stored', year: 2021, g: ['scifi'], seen: { x: '2026-12-01' } },
-      tt7: { id: 'tt7', type: 'movie', name: 'Dune Today', poster: 'p', year: 2026, g: [] },
-    })),
+    stub(snapshot, 'titles', async () => assert.fail('a search needs no list file')),
     stub(wikidata, 'search', async () => (live++, [{ imdb: 'tt5', name: 'Found live', year: '2020' }])),
   ];
   try {
     const rows = await addon.catalog('movie', 'wikimaze-trending', { search: 'dune' }, 'en');
-    assert.deepStrictEqual(rows.map((x) => x.id), ['tt1160419', 'tt0087182', 'tt7']);
-    assert.strictEqual(rows[0].poster, 'stored');
+    assert.deepStrictEqual(rows.map((x) => x.id), ['tt1160419', 'tt0087182']);
     assert.deepStrictEqual(await addon.catalog('movie', 'wikimaze-trending', { search: 'dangal' }, 'en', 'in').then((r) => r.map((x) => x.id)), ['tt5074352']);
     assert.strictEqual(live, 0);
     const none = await addon.find('movie', 'wikimaze-library', { search: 'qqqqzzz' }, 'en');
@@ -641,6 +683,85 @@ test('harvest: new titles first, a share of the rest each day; TVmaze joined by 
   ];
   const rows = harvest.rows([{ q: 'Q1079', t: 'tt0903747', s: 100, series: true }], stored, shows);
   assert.deepStrictEqual(rows.map((r) => [r.t, r.series, r.fame, r.img, r.maze]), [['tt0903747', true, 100, '1/2.jpg', 169], ['tt7654321', true, 10, undefined, 5]]);
+});
+
+test('harvest: titles only the lists have are searchable too', () => {
+  const { storeOnly } = require('../src/harvest');
+  const e = (o) => ({ type: 'series', poster: 'p', g: ['crime'], in: false, ...o });
+  const rows = storeOnly([{ t: 'tt0903747' }], {
+    en: { tt0903747: e({ id: 'tt0903747', name: 'Known' }), tt0214341: e({ id: 'tt0214341', name: 'Dragon Ball Z', releaseInfo: '1989-1996', year: 1989 }) },
+    he: { tt0214341: e({ id: 'tt0214341', name: 'דרגון בול זי', en: 'Dragon Ball Z', releaseInfo: '1989-1996' }), tt5: e({ id: 'tt5', name: 'רצה', en: 'Running', releaseInfo: '2024-', in: true }) },
+  });
+  assert.deepStrictEqual(rows.map((r) => [r.t, r.en, r.he, r.y, r.end, r.running, r.in]), [
+    ['tt0214341', 'Dragon Ball Z', 'דרגון בול זי', 1989, 1996, undefined, undefined],
+    ['tt5', 'Running', 'רצה', 2024, undefined, true, 1],
+  ]);
+});
+
+test('list pages: rows without filters come from their own small file', async () => {
+  const store = require('../src/store');
+  const snapshot = require('../src/snapshot');
+  const e = (id, o = {}) => ({ id, type: 'movie', name: id, poster: 'p', releaseInfo: '2020', year: 2020, g: ['drama'], seen: {}, ...o });
+  const all = [e('tt1'), e('tt2', { in: true }), e('tt3'), e('tt4')];
+  // A film list may hold a title that is a series elsewhere: it is left out.
+  const titles = Object.fromEntries([...all, e('tt6', { type: 'series' })].map((x) => [x.id, x]));
+  const ids = ['tt1', 'tt6', 'tt2', 'tt3', 'tt4'];
+  const snap = { titles, lists: { 'movie/x': ids, 'movie/x@in': ids } };
+  assert.deepStrictEqual(store.pages(snap, 'movie/x', 2).map((p) => p.map((x) => x.id)), [['tt1', 'tt3'], ['tt4'], []]);
+  assert.deepStrictEqual(store.pages(snap, 'movie/x@in', 2).map((p) => p.length), [2, 2, 0]);
+  assert.strictEqual(snapshot.pageFile('he', 'movie/x@in', 1), 'pages/he/movie-x@in-1.json');
+  assert.deepStrictEqual(Object.keys(store.pages(snap, 'movie/x', 2)[0][0]), ['id', 'type', 'name', 'poster', 'releaseInfo']);
+
+  const asked = [];
+  let whole = 0;
+  const undo = [
+    stub(snapshot, 'page', async (...a) => (asked.push(a.join(' ')), a[4] < 3 ? [{ id: `page${a[4]}` }] : null)),
+    stub(snapshot, 'list', async () => (whole++, all)),
+    stub(snapshot, 'pool', async () => null),
+  ];
+  try {
+    const ids = async (...a) => (await addon.catalog('movie', ...a)).map((x) => x.id);
+    assert.deepStrictEqual(await ids('wikimaze-trending', {}, 'en'), ['page0']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '200' }, 'he', 'il'), ['page2']);
+    assert.deepStrictEqual(await ids('wikimaze-popular', {}, 'en', 'il'), ['page0']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', {}, 'en', 'in'), ['page0']);
+    assert.strictEqual(whole, 0);
+    // No file, a filter, an odd skip, or India's view of a shared list.
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '300' }, 'en'), []);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { genre: 'Drama' }, 'en'), ['tt1', 'tt3', 'tt4']);
+    assert.deepStrictEqual(await ids('wikimaze-trending', { skip: '1' }, 'en'), ['tt3', 'tt4']);
+    assert.deepStrictEqual(await ids('wikimaze-popular', {}, 'en', 'in'), ['tt1', 'tt2', 'tt3', 'tt4']);
+    assert.strictEqual(whole, 4);
+    assert.deepStrictEqual(asked, [
+      'movie wikimaze-trending en  0',
+      'movie wikimaze-trending he il 2',
+      'movie wikimaze-popular en  0',
+      'movie wikimaze-trending en in 0',
+      'movie wikimaze-trending en  3',
+    ]);
+  } finally {
+    undo.forEach((u) => u());
+  }
+});
+
+test('cache times: film pages a week, series pages 12 hours, lists under a day', async () => {
+  const snapshot = require('../src/snapshot');
+  const base = { genres: [], cast: [], director: [], writer: [], country: [], qid: 'Q1', name: 'X' };
+  const undo = [
+    stub(snapshot, 'details', async (lang, id) => (id === 'tt1' ? { type: 'movie', ...base } : { type: 'series', mazeId: null, ...base })),
+    stub(snapshot, 'page', async () => [{ id: 'tt1' }]),
+  ];
+  const server = createServer().listen(0);
+  const port = server.address().port;
+  const age = (p) => new Promise((resolve) => http.get({ port, path: p }, (res) => { res.resume(); resolve(Number(/max-age=(\d+)/.exec(res.headers['cache-control'])[1]) / 3600); }));
+  try {
+    assert.strictEqual(await age('/meta/movie/tt1.json'), 168);
+    assert.strictEqual(await age('/meta/series/tt2.json'), 12);
+    assert.strictEqual(await age('/catalog/movie/wikimaze-trending.json'), 20);
+  } finally {
+    undo.forEach((u) => u());
+    server.close();
+  }
 });
 
 test('harvest: a broken answer keeps the previous index', async () => {

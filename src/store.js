@@ -172,6 +172,19 @@ function preview(e) {
   return { id: e.id, type: e.type, name: e.name, poster: e.poster, releaseInfo: e.releaseInfo };
 }
 
+// The list `key` ("type/id[@region]") cut into pages of previews, for
+// snapshot.page: the same titles addon.find gives without filters, so Indian
+// ones only in region India's list. One empty page ends it, so scrolling to
+// the end needs nothing else.
+function pages({ titles, lists }, key, size) {
+  const [type] = key.split('/');
+  const india = key.endsWith('@in');
+  const rows = query(titles, { ids: lists[key], type }).filter((e) => india || !e.in).map(preview);
+  const out = [];
+  for (let at = 0; at < rows.length + size; at += size) out.push(rows.slice(at, at + size));
+  return out;
+}
+
 // Lists the add-on lets you search: the given list's own titles.
 function listsOf(e) {
   return Object.keys(e.seen || {});
@@ -189,5 +202,6 @@ module.exports = {
   query,
   facets,
   preview,
+  pages,
   listsOf,
 };

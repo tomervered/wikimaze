@@ -121,10 +121,11 @@ async function fetchOnce(url, accept, body, timeout) {
   });
 }
 
-// Fetch JSON with caching. Failed requests are not cached. Returns null on 404.
+// Fetch JSON with caching. Failed requests are not cached. Returns null on 404,
+// kept for `missTtl` seconds (for a file that may appear later).
 // `body` (a form-encoded string) makes it a POST, for queries too long for a
 // URL; the body is part of the cache key.
-function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeout = DEFAULT_TIMEOUT, keep = true } = {}) {
+function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeout = DEFAULT_TIMEOUT, keep = true, missTtl = ttl } = {}) {
   // Big one-time answers of the snapshot build are not worth remembering.
   if (!keep) return fetchOnce(url, accept, body, timeout * TIMEOUT_SCALE);
   const now = Date.now();
@@ -133,8 +134,14 @@ function getJson(url, { ttl = 6 * 3600, accept = 'application/json', body, timeo
   if (hit && hit.expires > now) return hit.promise;
 
   const promise = fetchOnce(url, accept, body, timeout * TIMEOUT_SCALE);
-  cache.set(key, { expires: now + ttl * 1000, promise });
-  promise.catch(() => cache.delete(key));
+  const entry = { expires: now + ttl * 1000, promise };
+  cache.set(key, entry);
+  promise.then(
+    (data) => {
+      if (data === null) entry.expires = now + missTtl * 1000;
+    },
+    () => cache.delete(key)
+  );
 
   if (cache.size > MAX_CACHE_ENTRIES) {
     // Drop the oldest tenth; Map keeps insertion order.

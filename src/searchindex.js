@@ -1,5 +1,5 @@
 // The search index: every film and series worth finding (about 300,000), in
-// one compressed file on the `data` branch (snapshot/index.bin.gz).
+// one compressed file on the `data` branch (snapshot/index.bin.zst).
 // src/harvest.js collects the titles, encode() writes the file during the
 // daily build, and the add-on opens it on the first search (see
 // snapshot.searchIndex) and answers from memory, without asking anyone.
@@ -10,7 +10,7 @@
 //
 //   titles  sorted best known first, so a lower position means more famous
 //   words   every distinct word of every name, sorted, each with the
-//           positions of the titles that have it
+//           positions of the titles that have it, as gaps of 1 to 5 bytes
 //
 // Everything here is pure (no network), so it is tested directly.
 
@@ -19,7 +19,7 @@ const { promisify } = require('node:util');
 const genres = require('./genres');
 const { norm } = require('./store');
 
-const VERSION = 1;
+const VERSION = 2;
 const GENRE_KEYS = genres.all('en').map((g) => g.key); // at most 32: one bit each
 const LANGS = ['en', 'he'];
 const SERIES = 1;
@@ -112,10 +112,7 @@ function encode(records, built = new Date().toISOString()) {
   });
   const words = [...postings.keys()].sort((a, b) => (a < b ? -1 : 1));
   const { blob: names, offsets: nameAt } = joinText(text);
-  const postAt = new Uint32Array(words.length + 1);
-  words.forEach((w, i) => (postAt[i + 1] = postAt[i] + postings.get(w).length));
-  const post = new Uint32Array(postAt[words.length]);
-  words.forEach((w, i) => post.set(postings.get(w), postAt[i]));
+  const { blob: post, offsets: postAt } = joinBytes(words.map((w) => gaps(postings.get(w))));
 
   const sections = {
     ...col,
@@ -140,12 +137,31 @@ function encode(records, built = new Date().toISOString()) {
   json += ' '.repeat((4 - ((Buffer.byteLength(json) + 4) % 4)) % 4);
   const size = Buffer.alloc(4);
   size.writeUInt32LE(Buffer.byteLength(json));
-  return zlib.gzipSync(Buffer.concat([size, Buffer.from(json), ...parts]), { level: 9 });
+  // Slow to write, once a day; quick to read. The window spans the whole file.
+  const { ZSTD_c_compressionLevel, ZSTD_c_windowLog } = zlib.constants;
+  return zlib.zstdCompressSync(Buffer.concat([size, Buffer.from(json), ...parts]), {
+    params: { [ZSTD_c_compressionLevel]: 19, [ZSTD_c_windowLog]: 25 },
+  });
 }
 
-function joinText(list) {
-  const buffers = list.map((s) => Buffer.from(s));
-  const offsets = new Uint32Array(list.length + 1);
+// Rising positions as the gaps between them, 7 bits a byte, low bits first;
+// the top bit says that more follows.
+function gaps(positions) {
+  const out = [];
+  let last = 0;
+  for (const p of positions) {
+    let d = p - last;
+    last = p;
+    for (; d > 127; d >>>= 7) out.push((d & 127) | 128);
+    out.push(d);
+  }
+  return Buffer.from(out);
+}
+
+const joinText = (list) => joinBytes(list.map((s) => Buffer.from(s)));
+
+function joinBytes(buffers) {
+  const offsets = new Uint32Array(buffers.length + 1);
   buffers.forEach((b, i) => (offsets[i + 1] = offsets[i] + b.length));
   return { blob: Buffer.concat(buffers), offsets };
 }
@@ -154,19 +170,30 @@ function joinText(list) {
 
 const TYPES = { Uint8Array, Uint16Array, Uint32Array };
 
-async function open(gz) {
-  const raw = await promisify(zlib.gunzip)(gz);
+async function open(file) {
+  const gzip = file[0] === 0x1f; // version 1
+  const raw = await promisify(gzip ? zlib.gunzip : zlib.zstdDecompress)(file);
   // Own, aligned memory: number columns can't start at an odd address.
   const bytes = raw.byteOffset % 4 ? new Uint8Array(raw) : raw;
   const jsonSize = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
   const head = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset + 4, jsonSize).toString());
-  if (head.version !== VERSION) throw new Error(`index version ${head.version}`);
+  if (head.version !== VERSION && head.version !== 1) throw new Error(`index version ${head.version}`);
   const start = bytes.byteOffset + 4 + jsonSize;
   const col = {};
   for (const [name, [type, at, length]] of Object.entries(head.sections)) {
     col[name] = new TYPES[type](bytes.buffer, start + at, length);
   }
+  if (head.version === 1) packPositions(col);
   return new SearchIndex(head, col);
+}
+
+// Version 1 (WikiMaze 0.3.0) kept whole positions. Read so that search goes on
+// between a deploy and the first build that writes the current version.
+function packPositions(col) {
+  const lists = Array.from({ length: col.postAt.length - 1 }, (_, w) => gaps(col.post.subarray(col.postAt[w], col.postAt[w + 1])));
+  const { blob, offsets } = joinBytes(lists);
+  col.post = blob;
+  col.postAt = offsets;
 }
 
 class SearchIndex {
@@ -263,8 +290,11 @@ class SearchIndex {
     const last = new Uint8Array(this.count);
     words.forEach((w, n) => {
       for (const [v, weight] of this.variants(w, fuzzy)) {
+        let i = 0;
         for (let p = postAt[v]; p < postAt[v + 1]; p++) {
-          const i = post[p];
+          let gap = post[p] & 127;
+          for (let shift = 7; post[p] > 127; shift += 7) gap |= (post[++p] & 127) << shift;
+          i += gap;
           if (last[i] === n + 1) continue; // a surer variant matched already
           last[i] = n + 1;
           hits[i] |= 1 << n;

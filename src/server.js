@@ -16,6 +16,11 @@ const store = require('./store');
 // A region may follow after a dash: "en-us", "he.tc-il" (Trending only).
 const LANG = /^([a-z]{2,3})(?:\.([a-z]+))?(?:-([a-z]{2}))?$/;
 const DAY = 86400;
+// Lists change once a day. A little under a day, so that the daily /warm
+// always finds yesterday's copy expired and brings in the new one.
+const LIST_AGE = 20 * 3600;
+// A film's page hardly changes; a series gets new episodes.
+const META_AGE = { movie: 7 * DAY, series: 12 * 3600 };
 
 // maxAge: how long Stremio and Vercel's CDN treat a response as fresh.
 // stale: how long after that the CDN still answers instantly with the old
@@ -106,7 +111,7 @@ async function route(req, res) {
     const search = extra && extra.includes('search=');
     // An empty list may only mean an upstream timed out: keep it briefly.
     if (!metas.length) return send(res, 200, { metas }, { maxAge: 60 });
-    return send(res, 200, { metas }, search ? { maxAge: 6 * 3600, stale: DAY } : { maxAge: 6 * 3600, stale: 7 * DAY });
+    return send(res, 200, { metas }, search ? { maxAge: 6 * 3600, stale: DAY } : { maxAge: LIST_AGE, stale: 7 * DAY });
   }
   if (parts[0] === 'meta' && parts.length === 3) {
     const [, type, id] = parts;
@@ -117,7 +122,7 @@ async function route(req, res) {
       delete meta.partial;
       return send(res, 200, { meta }, { maxAge: 300 });
     }
-    return send(res, 200, { meta }, { maxAge: 12 * 3600, stale: 7 * DAY });
+    return send(res, 200, { meta }, { maxAge: META_AGE[type], stale: 7 * DAY });
   }
   return send(res, 404, { err: 'not found', url: req.url });
 }

@@ -1,6 +1,6 @@
 {
   "name": "wikimaze-stremio-addon",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stremio metadata add-on merging Wikidata and TVmaze, keyed by IMDb id",
   "homepage": "https://github.com/tomervered/wikimaze",
   "license": "MIT",
@@ -10,6 +10,6 @@
     "test": "node --test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.15"
   }
 }

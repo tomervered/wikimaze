@@ -20,7 +20,8 @@ const tvmaze = require('./tvmaze');
 const searchindex = require('./searchindex');
 
 const SOURCE = 'titles.jsonl.gz';
-const INDEX = 'index.bin.gz';
+const INDEX = 'index.bin.zst';
+const OLD_INDEX = 'index.bin.gz'; // 0.3.0's, kept until a build succeeds
 const INFO = 'index.json';
 const REFRESH_DAYS = 14;
 const BATCH = 800;
@@ -111,6 +112,34 @@ function rows(ids, known, shows) {
   return [...out.values()];
 }
 
+// The title store's titles (store.js) that `list` lacks: ones without a film
+// or series class on Wikidata, or newer than today's list of ids.
+//   stores: { en: { tt: entry }, he: { tt: entry } }
+function storeOnly(list, stores) {
+  const have = new Set(list.map((r) => r.t));
+  const out = new Map();
+  for (const [lang, titles] of Object.entries(stores)) {
+    for (const e of Object.values(titles)) {
+      if (have.has(e.id) || !/^tt\d+$/.test(e.id)) continue;
+      const [, start, dash, end] = /^(\d{4})(-?)(\d{4})?/.exec(e.releaseInfo || '') || [];
+      const r = out.get(e.id) || {
+        t: e.id,
+        series: e.type === 'series',
+        fame: 0,
+        en: e.en || e.name,
+        y: Number(start) || e.year,
+        end: Number(end) || undefined,
+        running: Boolean(dash && !end) || undefined,
+        g: e.g,
+        in: e.in ? 1 : undefined,
+      };
+      if (lang === 'he' && e.name !== r.en) r.he = e.name;
+      out.set(e.id, r);
+    }
+  }
+  return [...out.values()];
+}
+
 // Facts for a batch; one too heavy for the query service goes in halves.
 async function askFacts(qids) {
   try {
@@ -124,9 +153,10 @@ async function askFacts(qids) {
 }
 
 // Runs the harvest: reads previousDir, writes the three files to outDir.
+// `stores` are the title stores of this build, by language.
 // Returns the index rows, or null on failure: then the previous files are
 // carried over.
-async function build(previousDir, outDir, budgetMs, log = () => {}) {
+async function build(previousDir, outDir, budgetMs, stores = {}, log = () => {}) {
   const started = Date.now();
   const day = dayNumber();
   const known = readSource(previousDir);
@@ -155,6 +185,7 @@ async function build(previousDir, outDir, budgetMs, log = () => {}) {
     // Without TVmaze the index would lose shows: keep yesterday's index.
     if (!shows || !shows.length) throw new Error('no TVmaze index');
     const list = rows(ids, known, shows);
+    list.push(...storeOnly(list, stores));
     const keep = new Set(ids.map((x) => x.q));
     const source = [...known.values()].filter((r) => keep.has(r.q)).map((r) => JSON.stringify(r)).join('\n');
     const file = searchindex.encode(list);
@@ -166,7 +197,7 @@ async function build(previousDir, outDir, budgetMs, log = () => {}) {
     return list;
   } catch (err) {
     log(`FAILED (${err.message}); keeping the previous index`);
-    for (const f of [SOURCE, INDEX, INFO]) {
+    for (const f of [SOURCE, INDEX, OLD_INDEX, INFO]) {
       const from = path.join(previousDir || '', f);
       if (previousDir && fs.existsSync(from)) fs.copyFileSync(from, path.join(outDir, f));
     }
@@ -174,4 +205,4 @@ async function build(previousDir, outDir, budgetMs, log = () => {}) {
   }
 }
 
-module.exports = { build, due, record, rows, INDEX, REFRESH_DAYS };
+module.exports = { build, due, record, rows, storeOnly, INDEX, REFRESH_DAYS };
